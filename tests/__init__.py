@@ -1,0 +1,1 @@
+"""Redmi Pulse unit tests."""
