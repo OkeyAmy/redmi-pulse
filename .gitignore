@@ -1,9 +1,45 @@
+# Python caches & virtual environments
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+env/
+.pytest_cache/
+
+# Local Redmi Pulse user data, reports, & undo journals
 .redmi-pulse/
+.redmi-pulse-phone/
+reports/
 reports/local/
+journal.json
+undo.env
+appops.undo
+
+# Research, dumps, logs, captures, & harness artifacts (NEVER commit or push)
+docs/
+research/
+recon/
+dumps/
+evidence/
+logs/
+harness/
+.superpowers/
 *.log
+*.tsv
+*.dump
+*.pcap
+*.apk
+*.vdex
+*.odex
+*.prof
+*.env
+.env*
+
+# Shizuku runtime binaries exported by users locally
+on-phone/rish
+on-phone/rish_shizuku.dex
+
+# OS junk
 .DS_Store
 Thumbs.db

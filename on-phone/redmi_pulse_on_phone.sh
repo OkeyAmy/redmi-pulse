@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Redmi Pulse On-Phone Helper (No PC required — Termux + Shizuku rish)
+#
+# Adapts automatically to your phone's real hardware & Android/OEM build:
+#   - Detects supported display refresh rates (60 / 90 / 120 / 144 Hz)
+#   - Detects HyperOS/MIUI vs standard AOSP refresh & speed controls
+#   - Detects total RAM so low-RAM phones get swap relief without crippling 8+ GB phones
+#   - Discovers your phone's actual launcher, dialer, SMS, and keyboard apps
+#
+# Safety rules:
+#   - NEVER uninstalls any app (no pm uninstall).
+#   - NEVER clears app data (no pm clear), wipes, or reboots.
+#   - Saves every original value in ~/.redmi-pulse-phone/undo.env before editing.
+#
+# Usage:
+#   bash redmi_pulse_on_phone.sh          # interactive menu
+#   bash redmi_pulse_on_phone.sh scan     # read-only check-up
+#   bash redmi_pulse_on_phone.sh boost    # guided reversible speed boost
+#   bash redmi_pulse_on_phone.sh compile  # ART compile core apps or chosen app
+#   bash redmi_pulse_on_phone.sh restrict # restrict background work on chosen app
+#   bash redmi_pulse_on_phone.sh undo     # restore saved previous values
+# ============================================================================
+
+set -u
+
+STATE_DIR="${HOME:-/data/local/tmp}/.redmi-pulse-phone"
+UNDO_FILE="$STATE_DIR/undo.env"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RISH_BIN=""
+if [[ "$(id -u 2>/dev/null || echo 99999)" -eq 2000 || "$(id -u 2>/dev/null || echo 99999)" -eq 0 ]]; then
+  SHELL_MODE="direct"
+elif command -v rish >/dev/null 2>&1; then
+  SHELL_MODE="rish"
+  RISH_BIN="$(command -v rish)"
+elif [[ -x "$SCRIPT_DIR/rish" ]]; then
+  SHELL_MODE="rish"
+  RISH_BIN="$SCRIPT_DIR/rish"
+else
+  SHELL_MODE="missing"
+fi
+
+run_sh() {
+  local cmd="$1"
+  if [[ "$SHELL_MODE" == "direct" ]]; then
+    sh -c "$cmd"
+  elif [[ "$SHELL_MODE" == "rish" ]]; then
+    "$RISH_BIN" -c "$cmd"
+  else
+    echo "Shizuku 'rish' was not found."
+    echo "1. Install Shizuku and start it via Wireless Debugging."
+    echo "2. In Shizuku -> 'Use Shizuku in terminal apps', export 'rish' + 'rish_shizuku.dex' to this folder or Termux PATH."
+    echo "3. Re-run: bash $0"
+    echo ""
+    echo "Tip: You can also use the full Python app on your phone without Shizuku via"
+    echo "Termux + Wireless Debugging ('pkg install python android-tools'). See README.md."
+    return 1
+  fi
+}
+
+require_shell() {
+  if [[ "$SHELL_MODE" == "missing" ]]; then
+    run_sh "true"
+    exit 1
+  fi
+  if ! run_sh "id" >/dev/null 2>&1; then
+    echo "Shizuku is not running or has not authorized this terminal."
+    echo "Open Shizuku, start the service, and approve Termux when prompted."
+    exit 1
+  fi
+}
+
+save_original() {
+  local var_name="$1" value="$2"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  touch "$UNDO_FILE"
+  if ! grep -q "^${var_name}=" "$UNDO_FILE" 2>/dev/null; then
+    printf '%s=%q\n' "$var_name" "$value" >> "$UNDO_FILE"
+  fi
+}
+
+ask_yes_no() {
+  local prompt="$1" reply=""
+  read -r -p "$prompt [y/N]: " reply || return 1
+  case "$reply" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_supported_rates() {
+  run_sh 'dumpsys display 2>/dev/null' | tr -d '\r' | awk '
+    /supportedRefreshRates/ {
+      s=$0; sub(/.*supportedRefreshRates *\[/, "", s); sub(/\].*/, "", s);
+      n=split(s, a, /[, ]+/);
+      for(i=1;i<=n;i++) if(a[i]+0 >= 30 && a[i]+0 <= 240) printf "%d\n", int(a[i]+0.5);
+    }
+    /fps=/ {
+      s=$0;
+      while(match(s, /fps=[0-9]+(\.[0-9]+)?/)) {
+        val=substr(s, RSTART+4, RLENGTH-4)+0;
+        if(val >= 30 && val <= 240) printf "%d\n", int(val+0.5);
+        s=substr(s, RSTART+RLENGTH);
+      }
+    }
+  ' | sort -nu
+}
+
+detect_core_packages() {
+  run_sh '
+    home_pkg=$(cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN 2>/dev/null | tr -d "\r" | grep "/" | head -n1 | cut -d/ -f1)
+    dialer_pkg=$(cmd role get-role-holders android.app.role.DIALER 2>/dev/null | tr -d "\r" | grep -oE "[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+" | head -n1)
+    sms_pkg=$(cmd role get-role-holders android.app.role.SMS 2>/dev/null | tr -d "\r" | grep -oE "[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+" | head -n1)
+    ime_pkg=$(settings get secure default_input_method 2>/dev/null | tr -d "\r" | cut -d/ -f1)
+    for p in "$home_pkg" "$dialer_pkg" "$sms_pkg" "$ime_pkg" com.android.systemui com.android.settings com.android.phone; do
+      if [ -n "$p" ] && pm path "$p" >/dev/null 2>&1; then
+        echo "$p"
+      fi
+    done
+  ' | tr -d '\r' | awk '!seen[$0]++'
+}
+
+pick_launchable_package() {
+  local all_pkgs filtered choice idx
+  all_pkgs="$(run_sh 'cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null' | tr -d '\r' | grep '/' | cut -d/ -f1 | awk '!seen[$0]++')"
+  if [[ -z "$all_pkgs" ]]; then
+    echo "Could not list launchable apps." >&2
+    return 1
+  fi
+  filtered="$all_pkgs"
+  while true; do
+    idx=1
+    while IFS= read -r line; do
+      printf '  %3d  %s\n' "$idx" "$line"
+      idx=$((idx + 1))
+    done <<< "$filtered"
+    read -r -p "Enter app number (or type a search word like 'whats', 'all' to reset, 'q' to cancel): " choice || return 1
+    case "$choice" in
+      q|Q|"") return 1 ;;
+      all|ALL) filtered="$all_pkgs"; continue ;;
+    esac
+    if [[ "$choice" =~ ^[0-9]+$ ]]; then
+      local picked
+      picked="$(printf '%s\n' "$filtered" | sed -n "${choice}p")"
+      if [[ -n "$picked" ]]; then
+        printf '%s' "$picked"
+        return 0
+      fi
+      echo "Number out of range."
+    else
+      local sub
+      sub="$(printf '%s\n' "$all_pkgs" | grep -i -F "$choice" || true)"
+      if [[ -n "$sub" ]]; then
+        filtered="$sub"
+      else
+        echo "No apps matched '$choice'. Try another keyword or 'all'."
+      fi
+    fi
+  done
+}
+
+scan_phone() {
+  require_shell
+  echo "============================================"
+  echo "  REDMI PULSE — Read-only Phone Check-up"
+  echo "============================================"
+  local rates_str
+  rates_str="$(detect_supported_rates | tr '\n' ' ' | sed 's/ *$//')"
+  run_sh '
+    echo "Model:   $(getprop ro.product.model) ($(getprop ro.product.manufacturer), Android $(getprop ro.build.version.release))"
+    echo "Build:   $(getprop ro.build.fingerprint)"
+    echo ""
+    echo "-- Memory & Swap --"
+    grep -E "MemTotal|MemAvailable|SwapTotal|SwapFree" /proc/meminfo
+    echo ""
+    echo "-- Storage (/data) --"
+    df -h /data | tail -n 1
+    echo ""
+    echo "-- Thermal (Framework vs Live HAL) --"
+    dumpsys thermalservice 2>/dev/null | grep -m1 "Thermal Status:" || echo "Thermal Status: Unknown"
+    dumpsys thermalservice 2>/dev/null | awk "/Current temperatures from HAL:/{f=1;next}/Current cooling/{f=0}f" | grep -E "SKIN|CPU|BATTERY" | head -n 5
+    echo ""
+    echo "-- Display & Animations --"
+    echo "Animation scales (global): $(settings get global window_animation_scale) / $(settings get global transition_animation_scale) / $(settings get global animator_duration_scale)"
+    echo "Window blurs disabled (1=off): $(settings get global disable_window_blurs)"
+    echo "System min/peak refresh: $(settings get system min_refresh_rate) / $(settings get system peak_refresh_rate)"
+    miui_hz=$(settings get secure miui_refresh_rate)
+    [ -n "$miui_hz" ] && [ "$miui_hz" != "null" ] && echo "HyperOS miui_refresh_rate: $miui_hz"
+    dumpsys display 2>/dev/null | grep -oE "renderFrameRate [0-9.]+" | head -n 1
+    echo ""
+    echo "-- ART App Compilation Summary --"
+    dumpsys package dexopt 2>/dev/null | grep "status=" | sed -E "s/.*\[status=([^]]+)\].*/\1/" | sort | uniq -c | sort -rn | head -n 8
+  ' | tr -d '\r'
+  [[ -n "$rates_str" ]] && echo "Supported display refresh rates: ${rates_str} Hz"
+}
+
+apply_boost() {
+  require_shell
+  echo "============================================"
+  echo "  REDMI PULSE — Adaptive Reversible Boost"
+  echo "  (No apps uninstalled. No data cleared.)"
+  echo "============================================"
+
+  local cur_w cur_t cur_a cur_blur cur_wall cur_hz cur_min cur_peak cur_speed cur_speed_en mem_kb mem_gib
+  cur_w="$(run_sh "settings get global window_animation_scale" | tr -d '\r')"
+  cur_t="$(run_sh "settings get global transition_animation_scale" | tr -d '\r')"
+  cur_a="$(run_sh "settings get global animator_duration_scale" | tr -d '\r')"
+  cur_blur="$(run_sh "settings get global disable_window_blurs" | tr -d '\r')"
+  cur_wall="$(run_sh "settings get global wallpaper_animation_supported" | tr -d '\r')"
+  cur_hz="$(run_sh "settings get secure miui_refresh_rate" | tr -d '\r')"
+  cur_min="$(run_sh "settings get system min_refresh_rate" | tr -d '\r')"
+  cur_peak="$(run_sh "settings get system peak_refresh_rate" | tr -d '\r')"
+  cur_speed="$(run_sh "settings get system speed_mode" | tr -d '\r')"
+  cur_speed_en="$(run_sh "settings get secure speed_mode_enable" | tr -d '\r')"
+  mem_kb="$(run_sh "awk '/^MemTotal:/{print \$2}' /proc/meminfo" | tr -d '\r')"
+  mem_gib="$(awk -v k="${mem_kb:-0}" 'BEGIN{printf "%.1f", k/1048576}')"
+  echo "Detected RAM: ${mem_gib} GiB"
+
+  echo ""
+  echo "1) Animation scales (current: $cur_w / $cur_t / $cur_a)"
+  if ask_yes_no "Set animation scales to 0.5x for snappier transitions?"; then
+    save_original "ORIG_ANIM_W" "$cur_w"
+    save_original "ORIG_ANIM_T" "$cur_t"
+    save_original "ORIG_ANIM_A" "$cur_a"
+    run_sh "settings put global window_animation_scale 0.5 && settings put global transition_animation_scale 0.5 && settings put global animator_duration_scale 0.5"
+    echo "   Applied 0.5x animation scales."
+  elif ask_yes_no "Set animation scales to 0.0 (instant transitions)?"; then
+    save_original "ORIG_ANIM_W" "$cur_w"
+    save_original "ORIG_ANIM_T" "$cur_t"
+    save_original "ORIG_ANIM_A" "$cur_a"
+    run_sh "settings put global window_animation_scale 0.0 && settings put global transition_animation_scale 0.0 && settings put global animator_duration_scale 0.0"
+    echo "   Applied 0.0 animation scales."
+  fi
+
+  echo ""
+  echo "2) Window blurs & wallpaper zoom (current blur_off=$cur_blur, wallpaper_anim=$cur_wall)"
+  if ask_yes_no "Disable window blurs & wallpaper zoom to reduce GPU load?"; then
+    save_original "ORIG_BLUR" "$cur_blur"
+    save_original "ORIG_WALL" "$cur_wall"
+    run_sh "settings put global disable_window_blurs 1 && settings put global wallpaper_animation_supported 0"
+    echo "   Disabled window blurs and wallpaper animation."
+  fi
+
+  local rates_list=()
+  while IFS= read -r r; do
+    [[ -n "$r" ]] && rates_list+=("$r")
+  done < <(detect_supported_rates)
+
+  if (( ${#rates_list[@]} > 1 )); then
+    echo ""
+    echo "3) Display refresh rate (detected supported rates: ${rates_list[*]} Hz)"
+    local i=1
+    for r in "${rates_list[@]}"; do
+      echo "   $i) ${r} Hz"
+      i=$((i + 1))
+    done
+    echo "   s) Skip"
+    read -r -p "Choose refresh rate [1-${#rates_list[@]} or s]: " hz_choice || hz_choice="s"
+    if [[ "$hz_choice" =~ ^[0-9]+$ ]] && (( hz_choice >= 1 && hz_choice <= ${#rates_list[@]} )); then
+      local target_hz="${rates_list[$((hz_choice - 1))]}"
+      save_original "ORIG_MIN_HZ" "$cur_min"
+      save_original "ORIG_PEAK_HZ" "$cur_peak"
+      run_sh "settings put system min_refresh_rate $target_hz && settings put system peak_refresh_rate $target_hz"
+      if [[ -n "$cur_hz" && "$cur_hz" != "null" ]]; then
+        save_original "ORIG_MIUI_HZ" "$cur_hz"
+        run_sh "settings put secure miui_refresh_rate $target_hz"
+      fi
+      echo "   Applied ${target_hz} Hz refresh rate."
+    fi
+  fi
+
+  if [[ "$cur_speed" == "0" || "$cur_speed" == "1" ]]; then
+    echo ""
+    echo "4) HyperOS Speed Mode detected (current speed_mode=$cur_speed)"
+    if ask_yes_no "Enable HyperOS Speed Mode?"; then
+      save_original "ORIG_SPEED_MODE" "$cur_speed"
+      save_original "ORIG_SPEED_MODE_EN" "$cur_speed_en"
+      run_sh "settings put system speed_mode 1 && settings put secure speed_mode_enable 1"
+      echo "   Enabled HyperOS Speed Mode."
+    fi
+  fi
+
+  if (( ${mem_kb:-0} > 0 && ${mem_kb:-0} <= 4718592 )); then
+    echo ""
+    echo "5) Low-RAM memory optimization (${mem_gib} GiB detected — until next reboot)"
+    if ask_yes_no "Enable cached-process OOM re-ranking & 24-slot cap to reduce swap thrashing?"; then
+      run_sh "device_config put activity_manager max_cached_processes 24 && device_config put activity_manager use_oom_re_ranking true"
+      echo "   Applied cached-process tuning."
+    fi
+  else
+    echo ""
+    echo "5) Memory tuning: skipped 24-app cap because this phone has ${mem_gib} GiB RAM."
+    if ask_yes_no "Enable Android OOM re-ranking (smart cached-app eviction, until reboot)?"; then
+      run_sh "device_config put activity_manager use_oom_re_ranking true"
+      echo "   Enabled OOM re-ranking."
+    fi
+  fi
+
+  echo ""
+  echo "Done! Saved original values in $UNDO_FILE."
+}
+
+compile_menu() {
+  require_shell
+  echo "============================================"
+  echo "  REDMI PULSE — ART App Compilation"
+  echo "============================================"
+  echo "  1) Compile this phone's core apps (launcher, dialer, SMS, keyboard, SystemUI, Settings)"
+  echo "  2) Choose & search any installed app to compile"
+  echo "  q) Back"
+  read -r -p "Choose 1, 2, or q: " mode || return 0
+  case "$mode" in
+    1)
+      local core_pkgs
+      core_pkgs="$(detect_core_packages)"
+      if [[ -z "$core_pkgs" ]]; then
+        echo "No core packages discovered."
+        return 0
+      fi
+      echo "Discovered core packages on this phone:"
+      printf '  • %s\n' $core_pkgs
+      if ! ask_yes_no "Compile these core packages with speed-profile?"; then
+        echo "Cancelled."
+        return 0
+      fi
+      for p in $core_pkgs; do
+        printf 'Compiling %-42s ' "$p"
+        run_sh "cmd package compile -m speed-profile -f $p" 2>&1 | tr -d '\r'
+      done
+      ;;
+    2)
+      local pkg
+      pkg="$(pick_launchable_package)" || return 0
+      if ask_yes_no "Compile $pkg with speed-profile?"; then
+        run_sh "cmd package compile -m speed-profile -f $pkg" | tr -d '\r'
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+restrict_app() {
+  require_shell
+  echo "============================================"
+  echo "  REDMI PULSE — Background App Restriction"
+  echo "============================================"
+  echo "Tip: Avoid restricting your dialer, messaging, VPN, clock, or banking apps."
+  local pkg cur_mode
+  pkg="$(pick_launchable_package)" || return 0
+  cur_mode="$(run_sh "cmd appops get $pkg RUN_ANY_IN_BACKGROUND" | tr -d '\r')"
+  echo "Current background rule for $pkg:"
+  echo "  $cur_mode"
+  if ask_yes_no "Restrict background execution for $pkg?"; then
+    local mode_val="allow"
+    if [[ "$cur_mode" =~ RUN_ANY_IN_BACKGROUND:\ ([A-Za-z_]+) ]]; then
+      mode_val="${BASH_REMATCH[1]}"
+    elif [[ "$cur_mode" =~ Default\ mode:\ ([A-Za-z_]+) ]]; then
+      mode_val="${BASH_REMATCH[1]}"
+    fi
+    mkdir -p "$STATE_DIR"
+    printf 'APPOP\t%s\t%s\n' "$pkg" "$mode_val" >> "$STATE_DIR/appops.undo"
+    run_sh "cmd appops set $pkg RUN_ANY_IN_BACKGROUND ignore"
+    echo "Restricted $pkg (saved prior mode '$mode_val' for Undo)."
+  fi
+}
+
+undo_changes() {
+  require_shell
+  local did_anything=0
+  if [[ -f "$UNDO_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$UNDO_FILE"
+    echo "Restoring saved system settings..."
+    restore_key() {
+      local ns="$1" key="$2" val="$3"
+      if [[ -z "$val" || "$val" == "null" ]]; then
+        run_sh "settings delete $ns $key" >/dev/null 2>&1 || true
+      else
+        run_sh "settings put $ns $key $val" >/dev/null 2>&1 || true
+      fi
+    }
+    [[ "${ORIG_ANIM_W+x}" ]] && restore_key global window_animation_scale "$ORIG_ANIM_W"
+    [[ "${ORIG_ANIM_T+x}" ]] && restore_key global transition_animation_scale "$ORIG_ANIM_T"
+    [[ "${ORIG_ANIM_A+x}" ]] && restore_key global animator_duration_scale "$ORIG_ANIM_A"
+    [[ "${ORIG_BLUR+x}" ]]   && restore_key global disable_window_blurs "$ORIG_BLUR"
+    [[ "${ORIG_WALL+x}" ]]   && restore_key global wallpaper_animation_supported "$ORIG_WALL"
+    [[ "${ORIG_MIN_HZ+x}" ]] && restore_key system min_refresh_rate "$ORIG_MIN_HZ"
+    [[ "${ORIG_PEAK_HZ+x}" ]] && restore_key system peak_refresh_rate "$ORIG_PEAK_HZ"
+    [[ "${ORIG_MIUI_HZ+x}" ]] && restore_key secure miui_refresh_rate "$ORIG_MIUI_HZ"
+    [[ "${ORIG_SPEED_MODE+x}" ]] && restore_key system speed_mode "$ORIG_SPEED_MODE"
+    [[ "${ORIG_SPEED_MODE_EN+x}" ]] && restore_key secure speed_mode_enable "$ORIG_SPEED_MODE_EN"
+    run_sh "device_config delete activity_manager max_cached_processes; device_config delete activity_manager use_oom_re_ranking" >/dev/null 2>&1 || true
+    rm -f "$UNDO_FILE"
+    did_anything=1
+  fi
+
+  if [[ -f "$STATE_DIR/appops.undo" ]]; then
+    echo "Restoring saved app background permissions..."
+    while IFS=$'\t' read -r kind pkg prev_mode; do
+      if [[ "$kind" == "APPOP" && -n "$pkg" && -n "$prev_mode" ]]; then
+        run_sh "cmd appops set $pkg RUN_ANY_IN_BACKGROUND $prev_mode" >/dev/null 2>&1 || true
+        echo "  Restored $pkg -> $prev_mode"
+      fi
+    done < "$STATE_DIR/appops.undo"
+    rm -f "$STATE_DIR/appops.undo"
+    did_anything=1
+  fi
+
+  if [[ "$did_anything" -eq 0 ]]; then
+    echo "No saved undo state found in $STATE_DIR."
+  else
+    echo "All saved settings restored."
+  fi
+}
+
+menu() {
+  while true; do
+    echo ""
+    echo "REDMI PULSE — On-Phone Menu"
+    echo "  1  Check phone health (read-only)"
+    echo "  2  Guided Speed Boost (adapts to your screen Hz & RAM)"
+    echo "  3  ART compile core apps or pick an app"
+    echo "  4  Restrict a heavy background app"
+    echo "  5  Undo saved changes"
+    echo "  q  Quit"
+    read -r -p "Choose 1-5 or q: " choice || exit 0
+    case "$choice" in
+      1) scan_phone ;;
+      2) apply_boost ;;
+      3) compile_menu ;;
+      4) restrict_app ;;
+      5) undo_changes ;;
+      q|Q) exit 0 ;;
+      *) echo "Please choose 1-5 or q." ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  scan|status) scan_phone ;;
+  boost|apply) apply_boost ;;
+  compile)     compile_menu ;;
+  restrict)    restrict_app ;;
+  undo|revert) undo_changes ;;
+  menu)        menu ;;
+  *) echo "Usage: $0 [scan|boost|compile|restrict|undo|menu]"; exit 2 ;;
+esac

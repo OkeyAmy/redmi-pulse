@@ -10,11 +10,21 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .models import Device, Observation
-from .report import render_scan_report, save_local_report
-from .ui import choose_index, confirm, render_device_list, render_header, use_color
+from .report import load_latest_report, render_scan_report, save_local_report
+from .scan import summarize_diagnosis
+from .ui import (
+    choose_index,
+    confirm,
+    render_device_list,
+    render_diagnosis_card,
+    render_header,
+    render_section,
+    use_color,
+)
 
 OutputFn = Callable[[str], None]
 InputFn = Callable[[str], str]
+_SESSION_BENCHMARKS: dict[tuple[str, str, str], float] = {}
 
 
 class UserCancelled(Exception):
@@ -35,12 +45,13 @@ class Services:
     actions: Callable[..., int] | None = None
     undo: Callable[..., int] | None = None
     show_report: Callable[[], int] | None = None
+    boost: Callable[..., int] | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="Redmi Pulse",
-        description="A simple, local phone check-up for Redmi/Xiaomi devices.",
+        description="A simple, local phone check-up for Redmi/Xiaomi and Android devices.",
         epilog=(
             "No apps uninstalled. No data erased. No surprise reboot. "
             "The first scan is read-only; I ask before changing anything."
@@ -49,11 +60,408 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--plain", action="store_true", help="disable terminal colors")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("scan", help="check the selected phone (read-only)")
+    commands.add_parser("boost", help="guided reversible speed boost for this phone")
     commands.add_parser("benchmark", help="benchmark apps you choose")
     commands.add_parser("fix", help="review supported reversible fixes")
     commands.add_parser("undo", help="restore a previous Redmi Pulse change")
     commands.add_parser("report", help="show the latest local report")
     return parser
+
+
+def _run_benchmark_workflow(
+    client: Any,
+    device: Device,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> int:
+    from .benchmark import (
+        choose_launchable_apps,
+        collect_interactive_frames,
+        run_launch_benchmark,
+    )
+    from .report import render_benchmark_report
+
+    package = choose_launchable_apps(client, input_fn=input_fn, output_fn=output_fn)
+    if package is None:
+        return 0
+
+    output_fn("")
+    output_fn(f"Selected {package}. Choose a benchmark test:")
+    output_fn("  1  Cold launch (3 runs — force-stops this app between runs)")
+    output_fn("  2  Warm return (3 runs — switches Home and back)")
+    output_fn("  3  Interactive scroll frames (you scroll for 10 seconds)")
+    output_fn("  q  Cancel")
+    mode_choice = input_fn("Choose 1, 2, 3, or q: ").strip().lower()
+    if mode_choice in {"q", "quit", "exit", ""}:
+        output_fn("Cancelled. Nothing was changed.")
+        return 0
+
+    samples = []
+    context_meta: dict[str, Any] = {}
+    if mode_choice == "1":
+        report_obj = run_launch_benchmark(
+            client,
+            package,
+            mode="cold_launch",
+            samples=3,
+            confirm_fn=lambda msg: confirm(msg, input_fn=input_fn, output_fn=output_fn),
+            output_fn=output_fn,
+        )
+        samples = list(report_obj.samples)
+        context_meta = {
+            "thermal_status": report_obj.environment_before.thermal_status,
+            "battery_level": report_obj.environment_before.battery_level,
+            "charging": report_obj.environment_before.charging,
+        }
+        if report_obj.median_ms is not None:
+            output_fn(
+                f"Cold launch ({report_obj.status}): median {report_obj.median_ms:.0f} ms "
+                f"(min {report_obj.min_ms:.0f} ms, max {report_obj.max_ms:.0f} ms)"
+            )
+            key = (device.serial, package, "cold_launch")
+            prev = _SESSION_BENCHMARKS.get(key)
+            if prev is not None and prev > 0:
+                delta = report_obj.median_ms - prev
+                pct = (delta / prev) * 100.0
+                output_fn(
+                    f"Session comparison: {prev:.0f} ms -> {report_obj.median_ms:.0f} ms "
+                    f"({delta:+.0f} ms, {pct:+.1f}%)"
+                )
+            else:
+                _SESSION_BENCHMARKS[key] = report_obj.median_ms
+        elif report_obj.note:
+            output_fn(f"Benchmark {report_obj.status}: {report_obj.note}")
+    elif mode_choice == "2":
+        report_obj = run_launch_benchmark(
+            client,
+            package,
+            mode="warm_return",
+            samples=3,
+            output_fn=output_fn,
+        )
+        samples = list(report_obj.samples)
+        context_meta = {
+            "thermal_status": report_obj.environment_before.thermal_status,
+            "battery_level": report_obj.environment_before.battery_level,
+            "charging": report_obj.environment_before.charging,
+        }
+        if report_obj.median_ms is not None:
+            output_fn(
+                f"Warm return ({report_obj.status}): median {report_obj.median_ms:.0f} ms "
+                f"(min {report_obj.min_ms:.0f} ms, max {report_obj.max_ms:.0f} ms)"
+            )
+            key = (device.serial, package, "warm_return")
+            prev = _SESSION_BENCHMARKS.get(key)
+            if prev is not None and prev > 0:
+                delta = report_obj.median_ms - prev
+                pct = (delta / prev) * 100.0
+                output_fn(
+                    f"Session comparison: {prev:.0f} ms -> {report_obj.median_ms:.0f} ms "
+                    f"({delta:+.0f} ms, {pct:+.1f}%)"
+                )
+            else:
+                _SESSION_BENCHMARKS[key] = report_obj.median_ms
+        elif report_obj.note:
+            output_fn(f"Benchmark {report_obj.status}: {report_obj.note}")
+    elif mode_choice == "3":
+        sample = collect_interactive_frames(
+            client, package, input_fn=input_fn, output_fn=output_fn
+        )
+        samples = [sample]
+        context_meta = {
+            "thermal_status": sample.thermal_status,
+            "battery_level": sample.battery_level,
+            "charging": sample.charging,
+        }
+        output_fn(f"Interactive frames: {sample.note}")
+    else:
+        output_fn("Invalid benchmark option.")
+        return 0
+
+    if samples:
+        rendered = render_benchmark_report(device, samples, context_meta)
+        output_fn(rendered)
+        try:
+            saved = save_local_report(rendered, "benchmark")
+            output_fn(f"Saved benchmark report: {saved}")
+        except OSError as exc:
+            output_fn(f"Could not save benchmark report: {exc}")
+    return 0
+
+
+def _confirm_action(details: dict[str, Any], input_fn: InputFn, output_fn: OutputFn) -> bool:
+    output_fn("")
+    output_fn(f"Proposed change: {details['title']}")
+    if details.get("package"):
+        output_fn(f"  App:           {details['package']}")
+    output_fn(f"  Setting:       {details['setting']}")
+    output_fn(f"  Current value: {details['old_value']}")
+    output_fn(f"  New value:     {details['new_value']}")
+    output_fn(f"  Warning:       {details['warning']}")
+    return confirm("Apply this reversible change?", input_fn=input_fn, output_fn=output_fn)
+
+
+def _build_dynamic_fix_menu(context: Any) -> list[tuple[str, str, str | None, bool]]:
+    from .actions import ACTION_REGISTRY
+
+    specs: list[tuple[str, str, str | None, bool]] = [
+        ("animation_scale", "Reduce animation scales to 0.5× (snappy & smooth)", "0.5", False),
+        ("animation_scale", "Set animation scales to 0.0× (instant transitions)", "0.0", False),
+        ("disable_window_blurs", "Disable window blurs (save GPU fill-rate)", "1", False),
+        ("wallpaper_animation", "Disable wallpaper zoom animation", "0", False),
+    ]
+    supported_rates = context.capabilities.get("supported_refresh_rates") or ()
+    high_rates = [hz for hz in supported_rates if hz > 60]
+    refresh_action_id = (
+        "miui_refresh_rate"
+        if context.capabilities.get("miui_refresh_rate") is True
+        else "display_refresh_rate"
+    )
+    for hz in high_rates:
+        label_prefix = "HyperOS" if refresh_action_id == "miui_refresh_rate" else "Android"
+        specs.append(
+            (refresh_action_id, f"Set {label_prefix} display refresh rate to {hz} Hz", str(hz), False)
+        )
+    if context.capabilities.get("hyperos_speed_mode") is True:
+        specs.append(
+            ("hyperos_speed_mode", "Enable HyperOS Speed Mode", "1", False)
+        )
+    specs.append(
+        ("art_compile", "Compile a chosen app ahead-of-time (ART speed-profile)", "speed-profile", True)
+    )
+    specs.append(
+        ("background_restriction", "Restrict background execution for a chosen app", None, True)
+    )
+    available: list[tuple[str, str, str | None, bool]] = []
+    for action_id, label, value, needs_pkg in specs:
+        action = ACTION_REGISTRY.get(action_id)
+        if action is None:
+            continue
+        ok, _reason = action.precondition(context)
+        if ok:
+            available.append((action_id, label, value, needs_pkg))
+    return available
+
+
+def _run_actions_workflow(
+    client: Any,
+    device: Device,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> int:
+    from .actions import apply_action
+    from .benchmark import choose_launchable_apps
+    from .device import build_device_context
+    from .journal import LocalJournal
+
+    output_fn("Checking supported fixes on this phone…")
+    context = build_device_context(client, device)
+    journal = LocalJournal()
+    available = _build_dynamic_fix_menu(context)
+
+    if not available:
+        output_fn("No supported reversible fixes were detected on this phone.")
+        return 0
+
+    output_fn(render_section("Supported reversible fixes"))
+    for idx, (_aid, label, _val, _pkg) in enumerate(available, start=1):
+        output_fn(f"  {idx}  {label}")
+    output_fn("  q  Back")
+
+    choice = choose_index(len(available), input_fn=input_fn, output_fn=output_fn)
+    if choice is None:
+        return 0
+
+    action_id, _label, value, needs_pkg = available[choice]
+    package: str | None = None
+    if needs_pkg:
+        package = choose_launchable_apps(client, input_fn=input_fn, output_fn=output_fn)
+        if package is None:
+            return 0
+
+    result = apply_action(
+        action_id,
+        client,
+        context,
+        journal,
+        value=value,
+        package=package,
+        confirm=lambda details: _confirm_action(details, input_fn, output_fn),
+    )
+    output_fn(result.message)
+    if result.applied and result.verified and result.undo_id:
+        output_fn(f"Undo ID recorded in local journal: {result.undo_id}")
+    return 0
+
+
+def _run_core_compile_workflow(
+    client: Any,
+    device: Device,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> int:
+    from .actions import apply_action
+    from .device import build_device_context
+    from .journal import LocalJournal
+
+    output_fn("Discovering this phone's core UI, launcher, dialer, SMS, and keyboard apps…")
+    context = build_device_context(client, device)
+    core_pkgs = context.capabilities.get("core_packages") or ()
+    if not core_pkgs:
+        output_fn("Could not discover core packages to compile on this device.")
+        return 0
+    if context.capabilities.get("art_compile") is not True:
+        output_fn("ART package compilation is unavailable on this device.")
+        return 0
+
+    output_fn("Core apps detected on this phone:")
+    for pkg in core_pkgs:
+        output_fn(f"  • {pkg}")
+    if not confirm(
+        f"Compile these {len(core_pkgs)} core apps with ART speed-profile? (reversible; no data touched)",
+        input_fn=input_fn,
+        output_fn=output_fn,
+    ):
+        output_fn("Cancelled. Nothing was changed.")
+        return 0
+
+    journal = LocalJournal()
+    for pkg in core_pkgs:
+        output_fn(f"  Compiling {pkg}…")
+        res = apply_action(
+            "art_compile",
+            client,
+            context,
+            journal,
+            value="speed-profile",
+            package=pkg,
+            confirm=lambda _d: True,
+        )
+        output_fn(f"    {res.message}")
+    return 0
+
+
+def _run_guided_boost_workflow(
+    client: Any,
+    device: Device,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> int:
+    from .actions import apply_action
+    from .device import build_device_context
+    from .journal import LocalJournal
+
+    output_fn(render_section("Guided Speed Boost"))
+    output_fn("Probing your hardware, refresh rates, RAM, and current settings…")
+    context = build_device_context(client, device)
+    journal = LocalJournal()
+
+    ram_gib = context.capabilities.get("total_ram_gib")
+    if isinstance(ram_gib, float):
+        tier = "compact (<=4.5 GiB)" if ram_gib <= 4.5 else ("midrange" if ram_gib <= 7.5 else "high-RAM (8+ GiB)")
+        output_fn(f"Detected RAM: {ram_gib:.1f} GiB ({tier})")
+
+    steps: list[tuple[str, str | None]] = [
+        ("animation_scale", "0.5"),
+        ("disable_window_blurs", "1"),
+        ("wallpaper_animation", "0"),
+    ]
+    supported_rates = context.capabilities.get("supported_refresh_rates") or ()
+    if supported_rates and max(supported_rates) > 60:
+        max_hz = str(max(supported_rates))
+        if context.capabilities.get("miui_refresh_rate") is True:
+            steps.append(("miui_refresh_rate", max_hz))
+        elif context.capabilities.get("standard_refresh_rate") is True:
+            steps.append(("display_refresh_rate", max_hz))
+    if context.capabilities.get("hyperos_speed_mode") is True:
+        steps.append(("hyperos_speed_mode", "1"))
+
+    applied_count = 0
+    for action_id, value in steps:
+        try:
+            res = apply_action(
+                action_id,
+                client,
+                context,
+                journal,
+                value=value,
+                confirm=lambda details: _confirm_action(details, input_fn, output_fn),
+            )
+            output_fn(res.message)
+            if res.applied and res.verified:
+                applied_count += 1
+        except Exception as exc:
+            output_fn(f"Skipped {action_id}: {exc}")
+
+    if context.capabilities.get("art_compile") is True and context.capabilities.get("core_packages"):
+        if confirm(
+            "Also compile core UI/launcher/dialer/keyboard apps for faster launches?",
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ):
+            _run_core_compile_workflow(client, device, input_fn, output_fn)
+
+    output_fn(f"\nGuided Speed Boost finished ({applied_count} setting change(s) applied & verified).")
+    return 0
+
+
+def _run_undo_workflow(
+    client: Any,
+    device: Device,
+    input_fn: InputFn,
+    output_fn: OutputFn,
+) -> int:
+    from .actions import restore_action
+    from .journal import LocalJournal, device_key_for, pending_mutations
+
+    journal = LocalJournal()
+    records = pending_mutations(journal, device_key_for(device.serial))
+    if not records:
+        output_fn("No active Redmi Pulse changes to undo for this phone.")
+        return 0
+
+    output_fn(render_section("Recorded changes you can undo"))
+    for idx, record in enumerate(records, start=1):
+        pkg_part = f" ({record.package})" if record.package else ""
+        output_fn(
+            f"  {idx}  {record.action_id}{pkg_part}: "
+            f"{record.new_value} -> restore {record.old_value}"
+        )
+    if len(records) > 1:
+        output_fn(f"  {len(records) + 1}  Restore ALL {len(records)} recorded changes")
+    choice = choose_index(
+        len(records) + (1 if len(records) > 1 else 0),
+        input_fn=input_fn,
+        output_fn=output_fn,
+    )
+    if choice is None:
+        return 0
+
+    if len(records) > 1 and choice == len(records):
+        if not confirm(
+            f"Restore all {len(records)} recorded changes?",
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ):
+            output_fn("Cancelled; no change was restored.")
+            return 0
+        for rec in reversed(records):
+            res = restore_action(client, journal, rec)
+            output_fn(f"  {rec.action_id}: {res.message}")
+        return 0
+
+    target = records[choice]
+    if not confirm(
+        f"Restore {target.action_id} back to {target.old_value}?",
+        input_fn=input_fn,
+        output_fn=output_fn,
+    ):
+        output_fn("Cancelled; no change was restored.")
+        return 0
+
+    result = restore_action(client, journal, target)
+    output_fn(result.message)
+    return 0
 
 
 def _default_services() -> Services:
@@ -76,6 +484,10 @@ def _default_services() -> Services:
         list_devices=list_devices,
         connect=connect,
         scan=collect_scan,
+        benchmark=_run_benchmark_workflow,
+        actions=_run_actions_workflow,
+        undo=_run_undo_workflow,
+        boost=_run_guided_boost_workflow,
     )
 
 
@@ -150,6 +562,8 @@ def _scan_selected(
         return None
     report = services.render_scan(device, observations)
     output_fn(report)
+    findings = summarize_diagnosis(observations)
+    output_fn(render_diagnosis_card(findings, color=color))
     try:
         path = services.save_report(report, "scan")
         output_fn(f"Saved a private report on this computer: {path}")
@@ -158,23 +572,37 @@ def _scan_selected(
     return device, client, observations
 
 
+def _active_undo_count(device: Device) -> int:
+    from .journal import LocalJournal, device_key_for, pending_mutations
+
+    try:
+        return len(pending_mutations(LocalJournal(), device_key_for(device.serial)))
+    except Exception:
+        return 0
+
+
 def _menu(
     services: Services,
     device: Device,
     client: Any,
     input_fn: InputFn,
     output_fn: OutputFn,
+    color: bool = False,
 ) -> int:
     """Offer workflows without applying anything automatically."""
     while True:
-        output_fn("")
-        output_fn("What would you like to do?")
-        output_fn("  1  Benchmark apps I choose")
-        output_fn("  2  Review safe fixes")
-        output_fn("  3  Undo a previous change")
+        active_undos = _active_undo_count(device) if services.undo is _run_undo_workflow else 0
+        undo_label = f"Undo a previous change ({active_undos} active)" if active_undos else "Undo a previous change"
+        output_fn(render_section("What would you like to do?", color=color))
+        output_fn("  1  Guided Speed Boost (recommended — walks through each fix)")
+        output_fn("  2  Choose an individual safe fix")
+        output_fn("  3  Compile core phone apps (ART speed-profile)")
+        output_fn("  4  Benchmark an app (with before/after comparison)")
+        output_fn(f"  5  {undo_label}")
+        output_fn("  6  Re-scan phone")
         output_fn("  q  Finish")
         try:
-            choice = input_fn("Choose 1, 2, 3, or q: ").strip().lower()
+            choice = input_fn("Choose 1-6 or q: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             output_fn("Finished. No unconfirmed changes were made.")
             return 0
@@ -182,22 +610,39 @@ def _menu(
             output_fn("Finished. No unconfirmed changes were made.")
             return 0
         if choice == "1":
-            if services.benchmark is None:
-                output_fn("Benchmark support is not available in this build yet.")
+            if services.boost is None:
+                output_fn("Guided Speed Boost is not available in this build.")
             else:
-                services.benchmark(client, device, input_fn, output_fn)
+                services.boost(client, device, input_fn, output_fn)
         elif choice == "2":
             if services.actions is None:
                 output_fn("No verified fixes are available for this phone yet.")
             else:
                 services.actions(client, device, input_fn, output_fn)
         elif choice == "3":
+            if services.actions is _run_actions_workflow:
+                _run_core_compile_workflow(client, device, input_fn, output_fn)
+            else:
+                output_fn("Core app compilation is unavailable in this build.")
+        elif choice == "4":
+            if services.benchmark is None:
+                output_fn("Benchmark support is not available in this build yet.")
+            else:
+                services.benchmark(client, device, input_fn, output_fn)
+        elif choice == "5":
             if services.undo is None:
                 output_fn("There are no recorded changes to undo.")
             else:
                 services.undo(client, device, input_fn, output_fn)
+        elif choice == "6":
+            try:
+                observations = services.scan(client, device)
+                output_fn(services.render_scan(device, observations))
+                output_fn(render_diagnosis_card(summarize_diagnosis(observations), color=color))
+            except Exception as exc:
+                output_fn(f"Re-scan failed: {exc}")
         else:
-            output_fn("Please choose 1, 2, 3, or q.")
+            output_fn("Please choose 1-6 or q.")
 
 
 def main(
@@ -211,12 +656,16 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "report":
-        if services is None:
-            services = _default_services()
-        if services.show_report is None:
-            output_fn("No local report viewer is available in this build.")
+        if services is not None and services.show_report is not None:
+            return services.show_report()
+        latest = load_latest_report()
+        if latest is None:
+            output_fn("No Redmi Pulse report has been saved on this computer yet.")
             return 0
-        return services.show_report()
+        path, text = latest
+        output_fn(text)
+        output_fn(f"Local report: {path}")
+        return 0
 
     try:
         services = services or _default_services()
@@ -234,12 +683,17 @@ def main(
             if args.command == "scan":
                 return 0
             device, client, _observations = result
-            return _menu(services, device, client, input_fn, output_fn)
+            return _menu(services, device, client, input_fn, output_fn, color=color)
 
         selected = _select_device(services, input_fn, output_fn, color)
         if selected is None:
             return 2
         device, client = selected
+        if args.command == "boost":
+            if services.boost is None:
+                output_fn("Guided Speed Boost is not available in this build.")
+                return 0
+            return services.boost(client, device, input_fn, output_fn)
         if args.command == "benchmark":
             if services.benchmark is None:
                 output_fn("Benchmark support is not available in this build yet.")

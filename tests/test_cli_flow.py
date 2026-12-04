@@ -90,6 +90,33 @@ class CliFlowTests(unittest.TestCase):
         self.assertEqual(self.scanned, [])
         self.assertTrue(any("Android Platform Tools" in line for line in self.output))
 
+    def test_report_command_never_probes_adb(self):
+        calls = []
+        services = Services(
+            find_adb=lambda: calls.append("find_adb") or None,
+            list_devices=lambda _path: calls.append("list_devices") or [],
+            connect=lambda _path, device: self._connect(device),
+            scan=lambda client, device: self._scan(client, device),
+            render_scan=lambda device, observations: "",
+            save_report=lambda text, kind: Path("/tmp/report.md"),
+        )
+        result = main(
+            ["report"],
+            services=services,
+            output_fn=self.output.append,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, [])
+
+    def test_default_services_wires_benchmark_actions_and_undo(self):
+        from redmipulse.cli import _default_services
+
+        default = _default_services()
+        self.assertIsNotNone(default.benchmark)
+        self.assertIsNotNone(default.actions)
+        self.assertIsNotNone(default.undo)
+        self.assertIsNotNone(default.boost)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,16 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn(self.device.serial, report)
         self.assertIn(self.device.masked_serial, report)
 
+    def test_scan_report_uses_identity_observations_when_device_fields_missing(self):
+        bare_device = Device(serial="R58M123456ABCDEF", state="device", model="2409BRN2CG")
+        observations = [
+            Observation("identity.android_release", "Android version", "observed", "16", "prop"),
+            Observation("identity.build", "Build fingerprint", "observed", "OS3.0.307", "prop"),
+        ]
+        report = render_scan_report(bare_device, observations)
+        self.assertIn("- **Android:** 16", report)
+        self.assertIn("- **Build:** OS3.0.307", report)
+
     def test_redact_masks_long_hex_identifier(self):
         identifier = "36394e16bf664ed99f772cb35f0d1570"
         result = redact("device id " + identifier)

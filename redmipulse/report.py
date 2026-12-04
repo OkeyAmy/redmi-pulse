@@ -20,15 +20,28 @@ def redact(text: str) -> str:
     return SERIAL_RE.sub(lambda match: "…" + match.group(0)[-5:], text)
 
 
+def _observed_value(observations: list[Observation], key: str) -> str | None:
+    for item in observations:
+        if item.key == key and item.status == "observed" and item.value:
+            return item.value
+    return None
+
+
 def render_scan_report(device: Device, observations: list[Observation]) -> str:
     """Render observations as a concise Markdown report."""
-    title = device.model or "Android phone"
+    title = device.model or _observed_value(observations, "identity.model") or "Android phone"
+    android_release = (
+        device.android_release
+        or _observed_value(observations, "identity.android_release")
+        or "Unknown"
+    )
+    build = device.build or _observed_value(observations, "identity.build") or "Unknown"
     lines = [
         "# Redmi Pulse phone check-up",
         "",
         f"- **Device:** {redact(title)}",
-        f"- **Android:** {redact(device.android_release or 'Unknown')}",
-        f"- **Build:** {redact(device.build or 'Unknown')}",
+        f"- **Android:** {redact(android_release)}",
+        f"- **Build:** {redact(build)}",
         f"- **Device ID:** {device.masked_serial}",
         f"- **Collected (UTC):** {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
         "",
@@ -119,6 +132,17 @@ def save_local_report(content: str, kind: str = "scan", root: Path | None = None
         if os.path.exists(temp_name):
             os.unlink(temp_name)
     return destination
+
+
+def load_latest_report(root: Path | None = None) -> tuple[Path, str] | None:
+    """Return the newest local Markdown report without connecting to a phone."""
+    base = local_data_dir() if root is None else root
+    report_dir = base / "reports"
+    candidates = sorted(report_dir.glob("*.md"), key=lambda path: path.stat().st_mtime)
+    if not candidates:
+        return None
+    latest = candidates[-1]
+    return latest, latest.read_text(encoding="utf-8")
 
 
 def save_private_json(payload: dict[str, Any], name: str, root: Path | None = None) -> Path:

@@ -90,3 +90,71 @@ def confirm(prompt: str, input_fn: InputFn = input, output_fn: OutputFn = print)
         output_fn("Cancelled; no change was made.")
         return False
     return answer in {"y", "yes"}
+
+
+def render_section(title: str, color: bool = False) -> str:
+    """Render a compact section header."""
+    line = "─" * max(len(title) + 4, 36)
+    heading = colorize(title, "1;36", color)
+    return f"\n{heading}\n{colorize(line, '90', color)}"
+
+
+def render_badge(status: str, color: bool = False) -> str:
+    """Render a short status badge."""
+    mapping = {
+        "observed": ("[OK]", "32"),
+        "likely": ("[TIP]", "33"),
+        "unknown": ("[?]", "90"),
+    }
+    label, code = mapping.get(status, (f"[{status}]", "0"))
+    return colorize(label, code, color)
+
+
+def render_diagnosis_card(findings: Sequence[str], color: bool = False) -> str:
+    """Render plain-English takeaways right after a phone scan."""
+    header = colorize("What may be slowing this phone down:", "1;33", color)
+    lines = [header]
+    for item in findings:
+        bullet = colorize("•", "33", color)
+        lines.append(f"  {bullet} {item}")
+    return "\n".join(lines)
+
+
+def choose_from_list(
+    items: Sequence[Any],
+    label_fn: Callable[[Any], str] = str,
+    *,
+    prompt: str = "Type a number, search keyword, or q to cancel: ",
+    allow_filter: bool = True,
+    input_fn: InputFn = input,
+    output_fn: OutputFn = print,
+) -> Any | None:
+    """Display a numbered list with optional live keyword filtering."""
+    if not items:
+        return None
+    visible = list(items)
+    while True:
+        for index, item in enumerate(visible, start=1):
+            output_fn(f"  {index}  {label_fn(item)}")
+        try:
+            answer = input_fn(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            output_fn("Cancelled.")
+            return None
+        lowered = answer.lower()
+        if lowered in {"q", "quit", "exit", ""}:
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(visible):
+            return visible[int(answer) - 1]
+        if allow_filter:
+            if lowered == "all":
+                visible = list(items)
+                continue
+            filtered = [item for item in items if lowered in label_fn(item).lower()]
+            if filtered:
+                visible = filtered
+                output_fn(f"Filtered to {len(visible)} match(es) (type 'all' to show all):")
+                continue
+            output_fn(f"No matches for '{answer}'. Enter a number or 'all'.")
+            continue
+        output_fn(f"Please enter a number from 1 to {len(visible)}, or q to cancel.")
