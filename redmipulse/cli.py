@@ -227,7 +227,19 @@ def _build_dynamic_fix_menu(context: Any) -> list[tuple[str, str, str | None, bo
             ("hyperos_speed_mode", "Enable HyperOS Speed Mode", "1", False)
         )
     specs.append(
+        ("memory_oom_tuning", "Tune ActivityManager OOM ranker & low-swap cleanup", None, False)
+    )
+    specs.append(
+        ("system_tracing_off", "Disable system-server profiling & jank telemetry overhead", None, False)
+    )
+    specs.append(
+        ("background_scans_off", "Disable always-on Wi-Fi & Bluetooth background scans", None, False)
+    )
+    specs.append(
         ("art_compile", "Compile a chosen app ahead-of-time (ART speed-profile)", "speed-profile", True)
+    )
+    specs.append(
+        ("art_compile", "Compile a chosen app fully native (ART speed)", "speed", True)
     )
     specs.append(
         ("background_restriction", "Restrict background execution for a chosen app", None, True)
@@ -317,8 +329,20 @@ def _run_core_compile_workflow(
     output_fn("Core apps detected on this phone:")
     for pkg in core_pkgs:
         output_fn(f"  • {pkg}")
+    output_fn("Choose ART compilation mode for these core apps:")
+    output_fn("  1  speed-profile (balanced — compiles frequently used code)")
+    output_fn("  2  speed (maximum — full ahead-of-time native machine code)")
+    output_fn("  q  Cancel")
+    mode_choice = input_fn("Choose 1, 2, or q: ").strip().lower()
+    if mode_choice == "1":
+        compile_mode = "speed-profile"
+    elif mode_choice == "2":
+        compile_mode = "speed"
+    else:
+        output_fn("Cancelled. Nothing was changed.")
+        return 0
     if not confirm(
-        f"Compile these {len(core_pkgs)} core apps with ART speed-profile? (reversible; no data touched)",
+        f"Compile these {len(core_pkgs)} core apps with ART {compile_mode}? (reversible; no data touched)",
         input_fn=input_fn,
         output_fn=output_fn,
     ):
@@ -327,13 +351,13 @@ def _run_core_compile_workflow(
 
     journal = LocalJournal()
     for pkg in core_pkgs:
-        output_fn(f"  Compiling {pkg}…")
+        output_fn(f"  Compiling {pkg} ({compile_mode})…")
         res = apply_action(
             "art_compile",
             client,
             context,
             journal,
-            value="speed-profile",
+            value=compile_mode,
             package=pkg,
             confirm=lambda _d: True,
         )
@@ -375,6 +399,12 @@ def _run_guided_boost_workflow(
             steps.append(("display_refresh_rate", max_hz))
     if context.capabilities.get("hyperos_speed_mode") is True:
         steps.append(("hyperos_speed_mode", "1"))
+    if context.capabilities.get("memory_oom_tuning") is True:
+        steps.append(("memory_oom_tuning", None))
+    if context.capabilities.get("system_tracing_off") is True:
+        steps.append(("system_tracing_off", None))
+    if context.capabilities.get("background_scans_off") is True:
+        steps.append(("background_scans_off", None))
 
     applied_count = 0
     for action_id, value in steps:

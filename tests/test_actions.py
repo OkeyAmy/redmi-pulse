@@ -71,8 +71,27 @@ class FakeAdb:
             if "--reset" in args:
                 self.values[("dexopt", pkg)] = "verify"
             else:
-                self.values[("dexopt", pkg)] = "speed-profile"
+                mode = args[4] if len(args) > 4 and args[3] == "-m" else "speed-profile"
+                self.values[("dexopt", pkg)] = mode
             return CommandResult(command, 0, "Success\n", "", 1)
+        if args[0] == "cmd" and len(args) == 3 and args[1] == "looper_stats":
+            self.values["looper_stats"] = args[2]
+            return CommandResult(command, 0, "", "", 1)
+        if args[0] == "device_config":
+            subcmd, namespace, key = args[1], args[2], args[3]
+            if subcmd == "get":
+                if (namespace, key) in self.override_reads:
+                    override = self.override_reads[(namespace, key)]
+                    stdout = override.pop(0) if isinstance(override, list) else override
+                else:
+                    stdout = self.values.get(("dc", namespace, key), "null")
+                return CommandResult(command, 0, stdout, "", 1)
+            if subcmd == "put":
+                self.values[("dc", namespace, key)] = args[4]
+                return CommandResult(command, 0, "", "", 1)
+            if subcmd == "delete":
+                self.values.pop(("dc", namespace, key), None)
+                return CommandResult(command, 0, "", "", 1)
         raise AssertionError(f"Unexpected shell command: {command!r}")
 
 
@@ -389,6 +408,9 @@ class ActionTests(unittest.TestCase):
                 "hyperos_speed_mode",
                 "background_restriction",
                 "art_compile",
+                "memory_oom_tuning",
+                "system_tracing_off",
+                "background_scans_off",
             },
         )
 
@@ -530,6 +552,89 @@ class ActionTests(unittest.TestCase):
                     _checked_shell(adb, *command)
 
         self.assertEqual(adb.calls, [])
+
+    def test_device_config_rejects_non_allowlisted_namespace_or_key(self):
+        adb = FakeAdb()
+        disallowed = (
+            ("device_config", "put", "runtime_native", "metrics.write-to-statsd", "false"),
+            ("device_config", "put", "activity_manager", "disable_app_profiler_pss_profiling", "true"),
+            ("device_config", "delete", "systemui", "notification_memory_logging_enabled"),
+            ("cmd", "looper_stats", "dump"),
+        )
+        for command in disallowed:
+            with self.subTest(command=command):
+                with self.assertRaises(ValueError):
+                    _checked_shell(adb, *command)
+        self.assertEqual(adb.calls, [])
+
+    def test_memory_oom_tuning_adapts_to_ram_and_restores_exact_prior_state(self):
+        # Low-RAM (<= 4.5 GiB) device sets all 5 keys and deletes unset ones on undo.
+        low_ram_ctx = device_context(memory_oom_tuning=True, total_ram_gib=3.56)
+        adb = FakeAdb(values={("dc", "activity_manager", "use_oom_re_ranking"): "false"})
+
+        res = apply_action("memory_oom_tuning", adb, low_ram_ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(res.verified)
+        self.assertEqual(adb.values[("dc", "activity_manager", "max_cached_processes")], "24")
+        self.assertEqual(adb.values[("dc", "activity_manager", "low_swap_threshold_percent")], "0.25")
+        self.assertEqual(adb.values[("dc", "activity_manager", "proactive_kills_enabled")], "true")
+
+        restored = restore_action(adb, self.journal, self.journal.pending()[0])
+        self.assertTrue(restored.verified)
+        self.assertEqual(adb.values[("dc", "activity_manager", "use_oom_re_ranking")], "false")
+        self.assertNotIn(("dc", "activity_manager", "max_cached_processes"), adb.values)
+        self.assertNotIn(("dc", "activity_manager", "proactive_kills_enabled"), adb.values)
+
+        # High-RAM (> 4.5 GiB) device skips max_cached_processes and low_swap_threshold_percent.
+        high_ram_adb = FakeAdb()
+        high_ram_ctx = device_context(memory_oom_tuning=True, total_ram_gib=8.0)
+        res_hi = apply_action("memory_oom_tuning", high_ram_adb, high_ram_ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(res_hi.verified)
+        self.assertNotIn(("dc", "activity_manager", "max_cached_processes"), high_ram_adb.values)
+        self.assertEqual(high_ram_adb.values[("dc", "activity_manager", "proactive_kills_enabled")], "true")
+
+    def test_system_tracing_off_and_background_scans_off_apply_rollback_and_undo(self):
+        ctx = device_context(system_tracing_off=True, background_scans_off=True)
+        adb = FakeAdb(
+            values={
+                "activity_starts_logging_enabled": "1",
+                "binder_calls_stats": "latency_observer_sharding_modulo=100",
+                ("dc", "interaction_jank_monitor", "enabled"): "true",
+                "wifi_scan_always_enabled": "1",
+                "ble_scan_always_enabled": "1",
+            }
+        )
+
+        tr_res = apply_action("system_tracing_off", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(tr_res.verified)
+        self.assertEqual(adb.values["activity_starts_logging_enabled"], "0")
+        self.assertEqual(adb.values["binder_calls_stats"], "enabled=false")
+        self.assertEqual(adb.values[("dc", "interaction_jank_monitor", "enabled")], "false")
+        self.assertEqual(adb.values["looper_stats"], "reset")
+
+        sc_res = apply_action("background_scans_off", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(sc_res.verified)
+        self.assertEqual(adb.values["wifi_scan_always_enabled"], "0")
+        self.assertEqual(adb.values["ble_scan_always_enabled"], "0")
+
+        for record in list(self.journal.pending()):
+            self.assertTrue(restore_action(adb, self.journal, record).verified)
+
+        self.assertEqual(adb.values["activity_starts_logging_enabled"], "1")
+        self.assertEqual(adb.values["binder_calls_stats"], "latency_observer_sharding_modulo=100")
+        self.assertEqual(adb.values[("dc", "interaction_jank_monitor", "enabled")], "true")
+        self.assertEqual(adb.values["looper_stats"], "enable")
+        self.assertEqual(adb.values["wifi_scan_always_enabled"], "1")
+        self.assertEqual(adb.values["ble_scan_always_enabled"], "1")
+
+        # Verify rollback when read-back mismatches on background_scans_off.
+        fail_adb = FakeAdb(
+            values={"wifi_scan_always_enabled": "1", "ble_scan_always_enabled": "1"},
+            override_reads={"wifi_scan_always_enabled": ["1", "1", "1"]},
+        )
+        failed = apply_action("background_scans_off", fail_adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertFalse(failed.verified)
+        self.assertEqual(fail_adb.values["ble_scan_always_enabled"], "1")
+        self.assertEqual(self.journal.pending(), [])
 
 
 if __name__ == "__main__":

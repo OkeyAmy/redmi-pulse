@@ -202,6 +202,20 @@ def build_device_context(adb: AdbClient, device: Device) -> DeviceContext:
         item.key == "runtime.dexopt" and item.status != "unknown"
         for item in observations
     )
+    capabilities["memory_oom_tuning"] = (
+        _probe_ok(adb, "device_config", "get", "activity_manager", "max_cached_processes")
+        is not None
+    )
+    capabilities["system_tracing_off"] = (
+        _probe_ok(adb, "settings", "get", "global", "activity_starts_logging_enabled")
+        is not None
+        and _probe_ok(adb, "device_config", "get", "interaction_jank_monitor", "enabled")
+        is not None
+    )
+    capabilities["background_scans_off"] = (
+        _probe_ok(adb, "settings", "get", "global", "wifi_scan_always_enabled") is not None
+        and _probe_ok(adb, "settings", "get", "global", "ble_scan_always_enabled") is not None
+    )
     capabilities["launchable_packages"] = _query_launchable_packages(adb)
     capabilities["core_packages"] = _discover_core_packages(adb)
 

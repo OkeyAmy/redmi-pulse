@@ -148,6 +148,11 @@ class DeviceParserTests(unittest.TestCase):
                     ("settings", "get", "global", "wallpaper_animation_supported"): "1\n",
                     ("settings", "get", "secure", "miui_refresh_rate"): "60\n",
                     ("settings", "get", "system", "speed_mode"): "0\n",
+                    ("device_config", "get", "activity_manager", "max_cached_processes"): "16\n",
+                    ("settings", "get", "global", "activity_starts_logging_enabled"): "1\n",
+                    ("device_config", "get", "interaction_jank_monitor", "enabled"): "true\n",
+                    ("settings", "get", "global", "wifi_scan_always_enabled"): "1\n",
+                    ("settings", "get", "global", "ble_scan_always_enabled"): "1\n",
                     ("dumpsys", "display"): "supportedRefreshRates [120.0, 90.0, 60.0]\n",
                     ("cat", "/proc/meminfo"): "MemTotal: 8192000 kB\n",
                     ("cmd", "appops", "get", "com.android.settings", "RUN_ANY_IN_BACKGROUND"): "RUN_ANY_IN_BACKGROUND: allow\n",
@@ -185,6 +190,9 @@ class DeviceParserTests(unittest.TestCase):
         self.assertGreater(context.capabilities["total_ram_gib"], 7.0)
         self.assertTrue(context.capabilities["run_any_in_background"])
         self.assertTrue(context.capabilities["art_compile"])
+        self.assertTrue(context.capabilities["memory_oom_tuning"])
+        self.assertTrue(context.capabilities["system_tracing_off"])
+        self.assertTrue(context.capabilities["background_scans_off"])
         self.assertEqual(context.capabilities["launchable_packages"], ("com.android.settings",))
         self.assertIn("com.example.launcher", context.capabilities["core_packages"])
         self.assertIn("com.example.dialer", context.capabilities["core_packages"])

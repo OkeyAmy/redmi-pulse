@@ -284,18 +284,45 @@ apply_boost() {
 
   if (( ${mem_kb:-0} > 0 && ${mem_kb:-0} <= 4718592 )); then
     echo ""
-    echo "5) Low-RAM memory optimization (${mem_gib} GiB detected — until next reboot)"
-    if ask_yes_no "Enable cached-process OOM re-ranking & 24-slot cap to reduce swap thrashing?"; then
-      run_sh "device_config put activity_manager max_cached_processes 24 && device_config put activity_manager use_oom_re_ranking true"
-      echo "   Applied cached-process tuning."
+    echo "5) Low-RAM memory & OOM optimization (${mem_gib} GiB detected — until next reboot)"
+    if ask_yes_no "Enable OOM re-ranking, proactive low-swap cleanup & 24-slot cap to reduce swap thrashing?"; then
+      run_sh "device_config put activity_manager max_cached_processes 24 && device_config put activity_manager use_oom_re_ranking true && device_config put activity_manager proactive_kills_enabled true && device_config put activity_manager low_swap_threshold_percent 0.25 && device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true" >/dev/null 2>&1 || true
+      echo "   Applied low-RAM ActivityManager tuning."
     fi
   else
     echo ""
     echo "5) Memory tuning: skipped 24-app cap because this phone has ${mem_gib} GiB RAM."
-    if ask_yes_no "Enable Android OOM re-ranking (smart cached-app eviction, until reboot)?"; then
-      run_sh "device_config put activity_manager use_oom_re_ranking true"
-      echo "   Enabled OOM re-ranking."
+    if ask_yes_no "Enable Android OOM re-ranking & proactive swap cleanup (until reboot)?"; then
+      run_sh "device_config put activity_manager use_oom_re_ranking true && device_config put activity_manager proactive_kills_enabled true && device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true" >/dev/null 2>&1 || true
+      echo "   Enabled OOM re-ranking & proactive cleanup."
     fi
+  fi
+
+  local cur_act_log cur_binder cur_wifi_scan cur_ble_scan
+  cur_act_log="$(run_sh "settings get global activity_starts_logging_enabled" | tr -d '\r')"
+  cur_binder="$(run_sh "settings get global binder_calls_stats" | tr -d '\r')"
+  cur_wifi_scan="$(run_sh "settings get global wifi_scan_always_enabled" | tr -d '\r')"
+  cur_ble_scan="$(run_sh "settings get global ble_scan_always_enabled" | tr -d '\r')"
+
+  echo ""
+  echo "6) System-server profiling & jank telemetry overhead"
+  if ask_yes_no "Disable background Looper/Binder/Jank profiling to reduce CPU overhead?"; then
+    save_original "ORIG_ACT_LOG" "$cur_act_log"
+    save_original "ORIG_BINDER_STATS" "$cur_binder"
+    save_original "ORIG_LOOPER_DISABLED" "1"
+    run_sh "settings put global activity_starts_logging_enabled 0 && settings put global binder_calls_stats enabled=false" >/dev/null 2>&1 || true
+    run_sh "device_config put interaction_jank_monitor enabled false" >/dev/null 2>&1 || true
+    run_sh "cmd looper_stats disable && cmd looper_stats reset" >/dev/null 2>&1 || true
+    echo "   Disabled system-server profiling overhead."
+  fi
+
+  echo ""
+  echo "7) Always-on background Wi-Fi/BLE radio scans (wifi=$cur_wifi_scan, ble=$cur_ble_scan)"
+  if ask_yes_no "Disable always-on Wi-Fi/BLE background scans (normal Wi-Fi/BT still work when on)?"; then
+    save_original "ORIG_WIFI_SCAN" "$cur_wifi_scan"
+    save_original "ORIG_BLE_SCAN" "$cur_ble_scan"
+    run_sh "settings put global wifi_scan_always_enabled 0 && settings put global ble_scan_always_enabled 0"
+    echo "   Disabled always-on background Wi-Fi/BLE scanning."
   fi
 
   echo ""
@@ -321,13 +348,19 @@ compile_menu() {
       fi
       echo "Discovered core packages on this phone:"
       printf '  • %s\n' $core_pkgs
-      if ! ask_yes_no "Compile these core packages with speed-profile?"; then
+      echo "Choose compilation mode:"
+      echo "  1) speed-profile (balanced — hot paths)"
+      echo "  2) speed (maximum — full AOT native machine code)"
+      read -r -p "Choose 1 or 2 [1]: " cmode || cmode="1"
+      local cflag="speed-profile"
+      [[ "$cmode" == "2" ]] && cflag="speed"
+      if ! ask_yes_no "Compile these core packages with $cflag?"; then
         echo "Cancelled."
         return 0
       fi
       for p in $core_pkgs; do
         printf 'Compiling %-42s ' "$p"
-        run_sh "cmd package compile -m speed-profile -f $p" 2>&1 | tr -d '\r'
+        run_sh "cmd package compile -m $cflag -f $p" 2>&1 | tr -d '\r'
       done
       ;;
     2)
@@ -391,7 +424,12 @@ undo_changes() {
     [[ "${ORIG_MIUI_HZ+x}" ]] && restore_key secure miui_refresh_rate "$ORIG_MIUI_HZ"
     [[ "${ORIG_SPEED_MODE+x}" ]] && restore_key system speed_mode "$ORIG_SPEED_MODE"
     [[ "${ORIG_SPEED_MODE_EN+x}" ]] && restore_key secure speed_mode_enable "$ORIG_SPEED_MODE_EN"
-    run_sh "device_config delete activity_manager max_cached_processes; device_config delete activity_manager use_oom_re_ranking" >/dev/null 2>&1 || true
+    [[ "${ORIG_ACT_LOG+x}" ]] && restore_key global activity_starts_logging_enabled "$ORIG_ACT_LOG"
+    [[ "${ORIG_BINDER_STATS+x}" ]] && restore_key global binder_calls_stats "$ORIG_BINDER_STATS"
+    [[ "${ORIG_WIFI_SCAN+x}" ]] && restore_key global wifi_scan_always_enabled "$ORIG_WIFI_SCAN"
+    [[ "${ORIG_BLE_SCAN+x}" ]] && restore_key global ble_scan_always_enabled "$ORIG_BLE_SCAN"
+    [[ "${ORIG_LOOPER_DISABLED+x}" ]] && run_sh "cmd looper_stats enable" >/dev/null 2>&1 || true
+    run_sh "device_config delete activity_manager max_cached_processes; device_config delete activity_manager use_oom_re_ranking; device_config delete activity_manager proactive_kills_enabled; device_config delete activity_manager low_swap_threshold_percent; device_config delete activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled; device_config delete interaction_jank_monitor enabled" >/dev/null 2>&1 || true
     rm -f "$UNDO_FILE"
     did_anything=1
   fi

@@ -22,6 +22,37 @@ FORBIDDEN_COMMANDS = frozenset(
     {"pm", "fastboot", "reboot", "wipe", "format", "setprop", "rm", "uninstall", "clear"}
 )
 ALLOWED_COMPILE_MODES = frozenset({"speed-profile", "speed"})
+ALLOWED_DEVICE_CONFIG_KEYS: dict[str, frozenset[str]] = {
+    "activity_manager": frozenset(
+        {
+            "max_cached_processes",
+            "use_oom_re_ranking",
+            "proactive_kills_enabled",
+            "low_swap_threshold_percent",
+            "bg_current_drain_auto_restrict_abusive_apps_enabled",
+        }
+    ),
+    "interaction_jank_monitor": frozenset({"enabled"}),
+}
+MEMORY_OOM_KEYS = (
+    "max_cached_processes",
+    "use_oom_re_ranking",
+    "proactive_kills_enabled",
+    "low_swap_threshold_percent",
+    "bg_current_drain_auto_restrict_abusive_apps_enabled",
+)
+BACKGROUND_SCAN_KEYS = (
+    "wifi_scan_always_enabled",
+    "ble_scan_always_enabled",
+)
+SYSTEM_TRACING_KEYS = frozenset(
+    {
+        "activity_starts_logging_enabled",
+        "binder_calls_stats",
+        "jank_monitor_enabled",
+        "looper_stats",
+    }
+)
 
 ConfirmCallback = Callable[[dict[str, Any]], bool]
 
@@ -59,6 +90,22 @@ def _checked_shell(adb: Any, *args: str) -> Any:
         and args[2] == "compile"
     ):
         pass
+    elif (
+        root == "cmd"
+        and len(args) == 3
+        and args[1] == "looper_stats"
+        and args[2] in {"enable", "disable", "reset"}
+    ):
+        pass
+    elif root == "device_config" and len(args) >= 4 and args[1] in {"get", "put", "delete"}:
+        subcmd, namespace, key = args[1], args[2], args[3]
+        allowed_keys = ALLOWED_DEVICE_CONFIG_KEYS.get(namespace)
+        if not allowed_keys or key not in allowed_keys:
+            raise ValueError("DeviceConfig namespace or key is outside the allowlist.")
+        if subcmd == "put" and len(args) != 5:
+            raise ValueError("DeviceConfig put requires namespace, key, and value.")
+        if subcmd in {"get", "delete"} and len(args) != 4:
+            raise ValueError("DeviceConfig get/delete accepts only namespace and key.")
     else:
         raise ValueError("Action attempted a command outside the allowlist.")
     result = adb.shell(*args)
@@ -267,6 +314,104 @@ def _verify_art_compile(adb: Any, expected: Any, package: str | None) -> bool:
     return True
 
 
+def _read_device_config(adb: Any, namespace: str, key: str) -> str | None:
+    output = _checked_shell(adb, "device_config", "get", namespace, key).stdout.strip()
+    if not output:
+        raise RuntimeError(f"ADB returned no value for device_config {namespace}/{key}.")
+    return None if output.lower() == "null" else output
+
+
+def _write_device_config(adb: Any, namespace: str, key: str, value: str | None) -> None:
+    if value is None:
+        _checked_shell(adb, "device_config", "delete", namespace, key)
+    else:
+        _checked_shell(adb, "device_config", "put", namespace, key, str(value))
+
+
+def _read_memory_oom_config(adb: Any, _package: str | None) -> dict[str, str | None]:
+    return {
+        key: _read_device_config(adb, "activity_manager", key)
+        for key in MEMORY_OOM_KEYS
+    }
+
+
+def _write_memory_oom_config(
+    adb: Any, value: dict[str, str | None], _package: str | None
+) -> None:
+    for key, val in value.items():
+        if key not in ALLOWED_DEVICE_CONFIG_KEYS["activity_manager"]:
+            raise ValueError(f"Unsupported activity_manager key: {key}")
+        _write_device_config(adb, "activity_manager", key, val)
+
+
+def _verify_memory_oom_config(
+    adb: Any, expected: dict[str, str | None], _package: str | None
+) -> bool:
+    actual = _read_memory_oom_config(adb, None)
+    return all(actual.get(key) == val for key, val in expected.items())
+
+
+def _read_system_tracing(adb: Any, _package: str | None) -> dict[str, str | None]:
+    return {
+        "activity_starts_logging_enabled": _read_single_setting(
+            adb, "global", "activity_starts_logging_enabled"
+        ),
+        "binder_calls_stats": _read_single_setting(adb, "global", "binder_calls_stats"),
+        "jank_monitor_enabled": _read_device_config(
+            adb, "interaction_jank_monitor", "enabled"
+        ),
+        "looper_stats": "enabled",
+    }
+
+
+def _write_system_tracing(
+    adb: Any, value: dict[str, str | None], _package: str | None
+) -> None:
+    _write_single_setting(
+        adb, "global", "activity_starts_logging_enabled", value.get("activity_starts_logging_enabled")
+    )
+    _write_single_setting(adb, "global", "binder_calls_stats", value.get("binder_calls_stats"))
+    _write_device_config(
+        adb, "interaction_jank_monitor", "enabled", value.get("jank_monitor_enabled")
+    )
+    if value.get("looper_stats") == "disabled":
+        _checked_shell(adb, "cmd", "looper_stats", "disable")
+        _checked_shell(adb, "cmd", "looper_stats", "reset")
+    else:
+        _checked_shell(adb, "cmd", "looper_stats", "enable")
+
+
+def _verify_system_tracing(
+    adb: Any, expected: dict[str, str | None], _package: str | None
+) -> bool:
+    actual = _read_system_tracing(adb, None)
+    return (
+        actual["activity_starts_logging_enabled"] == expected.get("activity_starts_logging_enabled")
+        and actual["binder_calls_stats"] == expected.get("binder_calls_stats")
+        and actual["jank_monitor_enabled"] == expected.get("jank_monitor_enabled")
+    )
+
+
+def _read_background_scans(adb: Any, _package: str | None) -> dict[str, str | None]:
+    return {
+        key: _read_single_setting(adb, "global", key)
+        for key in BACKGROUND_SCAN_KEYS
+    }
+
+
+def _write_background_scans(
+    adb: Any, value: dict[str, str | None], _package: str | None
+) -> None:
+    for key in BACKGROUND_SCAN_KEYS:
+        _write_single_setting(adb, "global", key, value.get(key))
+
+
+def _verify_background_scans(
+    adb: Any, expected: dict[str, str | None], _package: str | None
+) -> bool:
+    return _read_background_scans(adb, None) == expected
+
+
 def _animation_precondition(context: DeviceContext) -> tuple[bool, str]:
     if context.capabilities.get("animation_scales") is not True:
         return False, "Animation scales have not been verified as supported."
@@ -313,6 +458,24 @@ def _art_compile_precondition(context: DeviceContext) -> tuple[bool, str]:
     if context.capabilities.get("art_compile") is not True:
         return False, "Package compilation (cmd package compile) is unavailable."
     return True, "ART package compilation is available."
+
+
+def _memory_oom_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("memory_oom_tuning") is not True:
+        return False, "ActivityManager DeviceConfig tuning is unavailable on this device."
+    return True, "ActivityManager DeviceConfig flags are readable."
+
+
+def _system_tracing_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("system_tracing_off") is not True:
+        return False, "System-server profiling/tracing controls are unavailable on this device."
+    return True, "System-server profiling/tracing controls are readable."
+
+
+def _background_scans_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("background_scans_off") is not True:
+        return False, "Always-on Wi-Fi/BLE scan settings are unavailable on this device."
+    return True, "Always-on Wi-Fi/BLE scan settings are readable."
 
 
 ACTION_REGISTRY: dict[str, Action] = {
@@ -429,6 +592,54 @@ ACTION_REGISTRY: dict[str, Action] = {
             "and briefly warms the CPU during compilation."
         ),
     ),
+    "memory_oom_tuning": Action(
+        action_id="memory_oom_tuning",
+        title="Tune ActivityManager OOM ranker & proactive swap cleanup",
+        precondition=_memory_oom_precondition,
+        read_current=_read_memory_oom_config,
+        apply=_write_memory_oom_config,
+        restore=_write_memory_oom_config,
+        verify=_verify_memory_oom_config,
+        setting="activity_manager (OOM ranker, proactive kills, low-swap threshold)",
+        operation="set",
+        restore_kind="activity_manager_config",
+        warning=(
+            "Re-ranks cached apps, trims stale empty processes when swap gets tight, "
+            "and balances multitasking on low-RAM phones. Resets automatically on reboot."
+        ),
+    ),
+    "system_tracing_off": Action(
+        action_id="system_tracing_off",
+        title="Disable system-server profiling & jank telemetry overhead",
+        precondition=_system_tracing_precondition,
+        read_current=_read_system_tracing,
+        apply=_write_system_tracing,
+        restore=_write_system_tracing,
+        verify=_verify_system_tracing,
+        setting="activity_starts_logging_enabled,binder_calls_stats,interaction_jank_monitor,looper_stats",
+        operation="set",
+        restore_kind="system_tracing",
+        warning=(
+            "Stops background Looper/Binder/Jank profiling inside system_server to cut "
+            "CPU overhead. Looper & DeviceConfig flags reset on reboot."
+        ),
+    ),
+    "background_scans_off": Action(
+        action_id="background_scans_off",
+        title="Disable always-on background Wi-Fi & Bluetooth scanning",
+        precondition=_background_scans_precondition,
+        read_current=_read_background_scans,
+        apply=_write_background_scans,
+        restore=_write_background_scans,
+        verify=_verify_background_scans,
+        setting="wifi_scan_always_enabled,ble_scan_always_enabled",
+        operation="set",
+        restore_kind="background_scans",
+        warning=(
+            "Stops background Wi-Fi/BLE radio scans when Wi-Fi/Bluetooth are turned off; "
+            "normal Wi-Fi and Bluetooth still work whenever switched on. Persists across reboot."
+        ),
+    ),
 }
 
 
@@ -473,6 +684,22 @@ def _restore_data(action: Action, old_value: Any) -> dict[str, Any]:
         return {"kind": "speed_mode_pair"}
     if action.restore_kind == "art_compile":
         return {"kind": "art_compile"}
+    if action.restore_kind == "activity_manager_config":
+        if (
+            not isinstance(old_value, dict)
+            or not old_value
+            or not set(old_value) <= ALLOWED_DEVICE_CONFIG_KEYS["activity_manager"]
+        ):
+            raise ValueError("ActivityManager journal entry is missing valid prior keys.")
+        return {"kind": "activity_manager_config"}
+    if action.restore_kind == "system_tracing":
+        if not isinstance(old_value, dict) or set(old_value) != SYSTEM_TRACING_KEYS:
+            raise ValueError("System tracing journal entry is missing its original values.")
+        return {"kind": "system_tracing"}
+    if action.restore_kind == "background_scans":
+        if not isinstance(old_value, dict) or set(old_value) != set(BACKGROUND_SCAN_KEYS):
+            raise ValueError("Background scans journal entry is missing its original values.")
+        return {"kind": "background_scans"}
     raise ValueError("Unknown restore operation.")
 
 
@@ -537,6 +764,36 @@ def apply_action(
         if mode not in ALLOWED_COMPILE_MODES:
             raise ValueError("ART compile mode must be 'speed-profile' or 'speed'.")
         requested = mode
+    elif action_id == "memory_oom_tuning":
+        if value is not None:
+            raise ValueError("Memory/OOM tuning does not accept a custom value.")
+        ram_gib = context.capabilities.get("total_ram_gib")
+        low_ram = isinstance(ram_gib, (int, float)) and ram_gib <= 4.5
+        oom_payload: dict[str, str] = {
+            "use_oom_re_ranking": "true",
+            "proactive_kills_enabled": "true",
+            "bg_current_drain_auto_restrict_abusive_apps_enabled": "true",
+        }
+        if low_ram:
+            oom_payload["max_cached_processes"] = "24"
+            oom_payload["low_swap_threshold_percent"] = "0.25"
+        requested = oom_payload
+    elif action_id == "system_tracing_off":
+        if value is not None:
+            raise ValueError("System tracing toggle does not accept a custom value.")
+        requested = {
+            "activity_starts_logging_enabled": "0",
+            "binder_calls_stats": "enabled=false",
+            "jank_monitor_enabled": "false",
+            "looper_stats": "disabled",
+        }
+    elif action_id == "background_scans_off":
+        if value is not None:
+            raise ValueError("Background scans toggle does not accept a custom value.")
+        requested = {
+            "wifi_scan_always_enabled": "0",
+            "ble_scan_always_enabled": "0",
+        }
     else:
         raise ValueError("Action is not in the reversible allowlist.")
 
