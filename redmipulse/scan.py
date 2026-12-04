@@ -313,7 +313,7 @@ def _active_refresh_rate(text: str | None) -> float | None:
     if text is None:
         return None
     match = re.search(
-        r"renderFrameRate\s*[=:]\s*(-?\d+(?:\.\d+)?)",
+        r"renderFrameRate\s*(?:[=:]\s*|\s+)(-?\d+(?:\.\d+)?)",
         text,
         flags=re.IGNORECASE,
     )
@@ -361,15 +361,33 @@ def _display_observation(adb: AdbClient) -> Observation:
     requests = [rate for rate in (requested_min, requested_peak) if rate is not None]
     mismatch = bool(requests and max(requests) > active)
     under_max = bool(supported and max(supported) > round(active))
+    thermal_cap_vote = bool(
+        display and "PRIORITY_THERMAL_LIMIT_REFRESH_RATE" in display
+    )
+    app_60_vote = bool(
+        display and "PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE" in display
+    )
     requested_text = ", ".join(f"{rate:g} Hz" for rate in requests) or "not reported"
     miui_part = f"; miui_refresh_rate: {miui_rate:g} Hz" if miui_rate is not None else ""
     supported_part = (
         f"; supported: {'/'.join(str(r) for r in supported)} Hz" if supported else ""
     )
+    vote_notes: list[str] = []
+    if thermal_cap_vote:
+        vote_notes.append("thermal limit vote active")
+    if app_60_vote:
+        vote_notes.append("app frame-rate vote active")
+    vote_part = f" ({', '.join(vote_notes)})" if vote_notes else ""
     status = "likely" if (mismatch or under_max) else "observed"
-    if mismatch:
+    if mismatch and thermal_cap_vote:
         explanation = (
-            "The stored refresh-rate request is higher than the active rate; the request may be overridden."
+            "The stored refresh-rate request is higher than the active rate because a "
+            "thermal limit vote capped the display; idle VRR also steps down to 60 Hz when static."
+        )
+    elif mismatch:
+        explanation = (
+            "The stored refresh-rate request is higher than the active rate; idle VRR "
+            "(when static), content frame-rate matching, or vendor policy may be stepping down."
         )
     elif under_max:
         explanation = (
@@ -381,7 +399,7 @@ def _display_observation(adb: AdbClient) -> Observation:
         key="display.refresh_rate",
         title="Display refresh rate",
         status=status,
-        value=f"requested: {requested_text}{miui_part}{supported_part}; active: {active:g} Hz",
+        value=f"requested: {requested_text}{miui_part}{supported_part}; active: {active:g} Hz{vote_part}",
         explanation=explanation,
         evidence=("settings get system min_refresh_rate", "settings get system peak_refresh_rate", "dumpsys display"),
     )

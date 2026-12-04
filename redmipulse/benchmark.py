@@ -686,3 +686,66 @@ def collect_interactive_frames(
             else None
         ),
     )
+
+
+def _parse_vmstat_uptime(text: str) -> tuple[int | None, int | None, float | None]:
+    pin = re.search(r"^\s*pswpin\s+(\d+)\s*$", text, re.MULTILINE)
+    pout = re.search(r"^\s*pswpout\s+(\d+)\s*$", text, re.MULTILINE)
+    up = re.search(r"^\s*(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s*$", text, re.MULTILINE)
+    return (
+        int(pin.group(1)) if pin else None,
+        int(pout.group(1)) if pout else None,
+        float(up.group(1)) if up else None,
+    )
+
+
+def measure_swap_rate(adb, seconds: int = 15) -> dict[str, float | bool | str | None]:
+    """Measure live zRAM swap-in and swap-out rates (GiB/h) via /proc/vmstat."""
+    if not isinstance(seconds, int) or not 1 <= seconds <= 120:
+        raise ValueError("seconds must be an integer between 1 and 120.")
+    cmd = (
+        f"grep -E '^pswp(in|out)' /proc/vmstat; cat /proc/uptime; "
+        f"sleep {seconds}; echo SEP; "
+        f"grep -E '^pswp(in|out)' /proc/vmstat; cat /proc/uptime"
+    )
+    res = _shell(adb, cmd, timeout=seconds + 15)
+    if res.returncode != 0 or "SEP" not in res.stdout:
+        return {
+            "available": False,
+            "swap_in_gib_h": None,
+            "swap_out_gib_h": None,
+            "dt_seconds": None,
+            "reason": res.stderr.strip() or "Could not read /proc/vmstat swap counters.",
+        }
+    before_blk, after_blk = res.stdout.split("SEP", 1)
+    i1, o1, u1 = _parse_vmstat_uptime(before_blk)
+    i2, o2, u2 = _parse_vmstat_uptime(after_blk)
+    if None in (i1, o1, u1, i2, o2, u2):
+        return {
+            "available": False,
+            "swap_in_gib_h": None,
+            "swap_out_gib_h": None,
+            "dt_seconds": None,
+            "reason": "Missing pswpin/pswpout or /proc/uptime counters.",
+        }
+    dt = u2 - u1
+    if dt <= 0.5:
+        return {
+            "available": False,
+            "swap_in_gib_h": None,
+            "swap_out_gib_h": None,
+            "dt_seconds": dt,
+            "reason": "Elapsed uptime window was too short.",
+        }
+    page_bytes = 4096.0
+    gib = float(2**30)
+    hours = dt / 3600.0
+    swap_in = round(((i2 - i1) * page_bytes / gib) / hours, 3)
+    swap_out = round(((o2 - o1) * page_bytes / gib) / hours, 3)
+    return {
+        "available": True,
+        "swap_in_gib_h": swap_in,
+        "swap_out_gib_h": swap_out,
+        "dt_seconds": round(dt, 2),
+        "reason": "",
+    }

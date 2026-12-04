@@ -22,6 +22,22 @@ FORBIDDEN_COMMANDS = frozenset(
     {"pm", "fastboot", "reboot", "wipe", "format", "setprop", "rm", "uninstall", "clear"}
 )
 ALLOWED_COMPILE_MODES = frozenset({"speed-profile", "speed"})
+STANDBY_BUCKETS = frozenset({"active", "working_set", "frequent", "rare", "restricted"})
+STANDBY_CODE_TO_NAME: dict[str, str] = {
+    "10": "active",
+    "20": "working_set",
+    "30": "frequent",
+    "40": "rare",
+    "45": "restricted",
+}
+HYPEROS_PRIVACY_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("personalized_ad_enabled", "global", "personalized_ad_enabled"),
+    ("lock_screen_magazine_status", "secure", "lock_screen_magazine_status"),
+    ("upload_log_pref", "secure", "upload_log_pref"),
+    ("upload_debug_log_pref", "secure", "upload_debug_log_pref"),
+    ("OFFLINE_FIND_SCAN", "global", "OFFLINE_FIND_SCAN"),
+    ("bluetooth_support_xiao_ai_scan", "global", "bluetooth_support_xiao_ai_scan"),
+)
 ALLOWED_DEVICE_CONFIG_KEYS: dict[str, frozenset[str]] = {
     "activity_manager": frozenset(
         {
@@ -72,7 +88,7 @@ class Action:
     warning: str
 
 
-def _checked_shell(adb: Any, *args: str) -> Any:
+def _checked_shell(adb: Any, *args: str, timeout: int = 15) -> Any:
     """Keep action execution inside the tiny, hard-coded command allowlist."""
     if not args:
         raise ValueError("Action attempted a command outside the allowlist.")
@@ -97,6 +113,53 @@ def _checked_shell(adb: Any, *args: str) -> Any:
         and args[2] in {"enable", "disable", "reset"}
     ):
         pass
+    elif (
+        root == "cmd"
+        and len(args) == 3
+        and args[1] == "deviceidle"
+        and args[2] == "whitelist"
+    ):
+        pass
+    elif (
+        root == "cmd"
+        and len(args) == 4
+        and args[1] == "deviceidle"
+        and args[2] == "whitelist"
+        and len(args[3]) > 1
+        and args[3][0] in {"+", "-"}
+        and PACKAGE_ID_RE.fullmatch(args[3][1:]) is not None
+    ):
+        pass
+    elif (
+        root == "cmd"
+        and args[1:3] == ("display", "get-match-content-frame-rate-pref")
+        and len(args) == 3
+    ):
+        pass
+    elif (
+        root == "cmd"
+        and args[1:3] == ("display", "set-match-content-frame-rate-pref")
+        and len(args) == 4
+        and args[3] in {"0", "1", "2"}
+    ):
+        pass
+    elif (
+        root == "cmd"
+        and len(args) == 4
+        and args[1] == "power"
+        and args[2] == "set-adaptive-power-saver-enabled"
+        and args[3] in {"true", "false"}
+    ):
+        pass
+    elif root == "am" and len(args) == 3 and args[1] == "get-standby-bucket":
+        _validate_package(args[2])
+    elif (
+        root == "am"
+        and len(args) == 4
+        and args[1] == "set-standby-bucket"
+        and args[3] in STANDBY_BUCKETS
+    ):
+        _validate_package(args[2])
     elif root == "device_config" and len(args) >= 4 and args[1] in {"get", "put", "delete"}:
         subcmd, namespace, key = args[1], args[2], args[3]
         allowed_keys = ALLOWED_DEVICE_CONFIG_KEYS.get(namespace)
@@ -108,7 +171,7 @@ def _checked_shell(adb: Any, *args: str) -> Any:
             raise ValueError("DeviceConfig get/delete accepts only namespace and key.")
     else:
         raise ValueError("Action attempted a command outside the allowlist.")
-    result = adb.shell(*args)
+    result = adb.shell(*args, timeout=timeout)
     if result.returncode != 0:
         detail = result.stderr.strip() or f"ADB exited with status {result.returncode}"
         raise RuntimeError(detail)
@@ -176,6 +239,83 @@ def _verify_appop(adb: Any, expected: str, package: str | None) -> bool:
     return _read_appop(adb, package) == expected
 
 
+def _read_appop_named(adb: Any, package: str, op: str) -> str | None:
+    try:
+        output = _checked_shell(adb, "cmd", "appops", "get", package, op).stdout
+    except Exception:
+        return None
+    match = re.search(rf"(?:^|\s){re.escape(op)}:\s*([A-Za-z_]+)", output)
+    if not match:
+        match = re.search(r"(?:^|\s)Default\s+mode:\s*([A-Za-z_]+)", output, re.IGNORECASE)
+    if not match:
+        return "default" if "No operations" in output else None
+    mode = match.group(1).lower()
+    return mode if mode in APP_OP_MODES else None
+
+
+def _read_standby_bucket(adb: Any, package: str) -> str | None:
+    try:
+        out = _checked_shell(adb, "am", "get-standby-bucket", package).stdout.strip()
+    except Exception:
+        return None
+    return out if out.isdigit() else None
+
+
+def _read_background_restriction(adb: Any, package: str | None) -> dict[str, str | None]:
+    if package is None:
+        raise ValueError("An explicitly selected app package is required.")
+    return {
+        "run_any": _read_appop(adb, package),
+        "run_in": _read_appop_named(adb, package, "RUN_IN_BACKGROUND"),
+        "bucket": _read_standby_bucket(adb, package),
+    }
+
+
+def _write_background_restriction(
+    adb: Any, value: dict[str, str | None] | str, package: str | None
+) -> None:
+    if package is None:
+        raise ValueError("An explicitly selected app package is required.")
+    if isinstance(value, str):
+        if value not in APP_OP_MODES:
+            raise ValueError("Invalid app-op mode.")
+        _checked_shell(adb, "cmd", "appops", "set", package, APP_OP, value)
+        try:
+            _checked_shell(adb, "cmd", "appops", "set", package, "RUN_IN_BACKGROUND", value)
+        except Exception:
+            pass
+        if value == "ignore":
+            try:
+                _checked_shell(adb, "am", "set-standby-bucket", package, "restricted")
+            except Exception:
+                pass
+        return
+    run_any = value.get("run_any")
+    if run_any not in APP_OP_MODES:
+        raise ValueError("Invalid app-op restore data.")
+    _checked_shell(adb, "cmd", "appops", "set", package, APP_OP, run_any)
+    run_in = value.get("run_in")
+    if run_in in APP_OP_MODES:
+        try:
+            _checked_shell(adb, "cmd", "appops", "set", package, "RUN_IN_BACKGROUND", run_in)
+        except Exception:
+            pass
+    bucket_name = STANDBY_CODE_TO_NAME.get(str(value.get("bucket") or ""))
+    if bucket_name in STANDBY_BUCKETS:
+        try:
+            _checked_shell(adb, "am", "set-standby-bucket", package, bucket_name)
+        except Exception:
+            pass
+
+
+def _verify_background_restriction(
+    adb: Any, expected: dict[str, str | None] | str, package: str | None
+) -> bool:
+    if isinstance(expected, str):
+        return _read_appop(adb, package) == expected
+    return _read_appop(adb, package) == expected.get("run_any")
+
+
 def _read_single_setting(adb: Any, namespace: str, key: str) -> str | None:
     output = _checked_shell(adb, "settings", "get", namespace, key).stdout.strip()
     if not output:
@@ -214,22 +354,93 @@ def _verify_wallpaper_anim(adb: Any, expected: str | None, _package: str | None)
     return _read_wallpaper_anim(adb, None) == expected
 
 
-def _read_miui_refresh(adb: Any, _package: str | None) -> str | None:
-    return _read_single_setting(adb, "secure", "miui_refresh_rate")
+def _read_cached_apps_freezer(adb: Any, _package: str | None) -> str | None:
+    return _read_single_setting(adb, "global", "cached_apps_freezer")
 
 
-def _write_miui_refresh(adb: Any, value: str | None, _package: str | None) -> None:
-    _write_single_setting(adb, "secure", "miui_refresh_rate", value)
+def _write_cached_apps_freezer(adb: Any, value: str | None, _package: str | None) -> None:
+    _write_single_setting(adb, "global", "cached_apps_freezer", value)
 
 
-def _verify_miui_refresh(adb: Any, expected: str | None, _package: str | None) -> bool:
-    return _read_miui_refresh(adb, None) == expected
+def _verify_cached_apps_freezer(adb: Any, expected: str | None, _package: str | None) -> bool:
+    return _read_cached_apps_freezer(adb, None) == expected
+
+
+def _read_match_content_fps(adb: Any) -> str | None:
+    try:
+        out = _checked_shell(
+            adb, "cmd", "display", "get-match-content-frame-rate-pref"
+        ).stdout.strip()
+    except Exception:
+        return None
+    match = re.search(r"(\d+)\s*$", out)
+    return match.group(1) if match else None
+
+
+def _read_miui_refresh(adb: Any, _package: str | None) -> dict[str, str | None]:
+    return {
+        "miui_refresh_rate": _read_single_setting(adb, "secure", "miui_refresh_rate"),
+        "min_refresh_rate": _read_single_setting(adb, "system", "min_refresh_rate"),
+        "peak_refresh_rate": _read_single_setting(adb, "system", "peak_refresh_rate"),
+        "user_refresh_rate": _read_single_setting(adb, "system", "user_refresh_rate"),
+        "match_content_frame_rate": _read_match_content_fps(adb),
+    }
+
+
+def _write_miui_refresh(
+    adb: Any, value: dict[str, str | None] | str | None, _package: str | None
+) -> None:
+    if not isinstance(value, dict):
+        _write_single_setting(adb, "secure", "miui_refresh_rate", value)
+        if isinstance(value, str):
+            _write_single_setting(adb, "system", "min_refresh_rate", value)
+            _write_single_setting(adb, "system", "peak_refresh_rate", value)
+            _write_single_setting(adb, "system", "user_refresh_rate", value)
+            if value.isdigit() and int(value) > 60:
+                try:
+                    _checked_shell(
+                        adb, "cmd", "display", "set-match-content-frame-rate-pref", "0"
+                    )
+                except Exception:
+                    pass
+        return
+    _write_single_setting(adb, "secure", "miui_refresh_rate", value.get("miui_refresh_rate"))
+    for key in ("min_refresh_rate", "peak_refresh_rate", "user_refresh_rate"):
+        _write_single_setting(adb, "system", key, value.get(key))
+    match_pref = value.get("match_content_frame_rate")
+    if match_pref in {"0", "1", "2"}:
+        try:
+            _checked_shell(
+                adb, "cmd", "display", "set-match-content-frame-rate-pref", match_pref
+            )
+        except Exception:
+            pass
+
+
+def _verify_miui_refresh(
+    adb: Any, expected: dict[str, str | None] | str | None, _package: str | None
+) -> bool:
+    actual = _read_miui_refresh(adb, None)
+    if not isinstance(expected, dict):
+        return (
+            actual["miui_refresh_rate"] == expected
+            and actual["min_refresh_rate"] == expected
+            and actual["peak_refresh_rate"] == expected
+            and actual["user_refresh_rate"] == expected
+        )
+    return (
+        actual["miui_refresh_rate"] == expected.get("miui_refresh_rate")
+        and actual["min_refresh_rate"] == expected.get("min_refresh_rate")
+        and actual["peak_refresh_rate"] == expected.get("peak_refresh_rate")
+        and actual["user_refresh_rate"] == expected.get("user_refresh_rate")
+    )
 
 
 def _read_display_refresh(adb: Any, _package: str | None) -> dict[str, str | None]:
     return {
         "min_refresh_rate": _read_single_setting(adb, "system", "min_refresh_rate"),
         "peak_refresh_rate": _read_single_setting(adb, "system", "peak_refresh_rate"),
+        "match_content_frame_rate": _read_match_content_fps(adb),
     }
 
 
@@ -239,9 +450,24 @@ def _write_display_refresh(
     if isinstance(value, str):
         _write_single_setting(adb, "system", "min_refresh_rate", value)
         _write_single_setting(adb, "system", "peak_refresh_rate", value)
+        if value.isdigit() and int(value) > 60:
+            try:
+                _checked_shell(
+                    adb, "cmd", "display", "set-match-content-frame-rate-pref", "0"
+                )
+            except Exception:
+                pass
         return
     for key in ("min_refresh_rate", "peak_refresh_rate"):
         _write_single_setting(adb, "system", key, value.get(key))
+    match_pref = value.get("match_content_frame_rate")
+    if match_pref in {"0", "1", "2"}:
+        try:
+            _checked_shell(
+                adb, "cmd", "display", "set-match-content-frame-rate-pref", match_pref
+            )
+        except Exception:
+            pass
 
 
 def _verify_display_refresh(
@@ -250,7 +476,10 @@ def _verify_display_refresh(
     actual = _read_display_refresh(adb, None)
     if isinstance(expected, str):
         return actual["min_refresh_rate"] == expected and actual["peak_refresh_rate"] == expected
-    return actual == expected
+    return (
+        actual["min_refresh_rate"] == expected.get("min_refresh_rate")
+        and actual["peak_refresh_rate"] == expected.get("peak_refresh_rate")
+    )
 
 
 def _read_speed_mode(adb: Any, _package: str | None) -> dict[str, str | None]:
@@ -283,7 +512,7 @@ def _verify_speed_mode(
 def _read_dexopt_status(adb: Any, package: str | None) -> str:
     if package is None:
         raise ValueError("An explicitly selected app package is required.")
-    result = adb.shell("dumpsys", "package", package)
+    result = adb.shell("dumpsys", "package", package, timeout=30)
     if result.returncode != 0:
         raise RuntimeError("Could not inspect package compilation state.")
     match = re.search(r"\[status=([^\]]+)\]", result.stdout)
@@ -294,21 +523,45 @@ def _apply_art_compile(adb: Any, mode: str, package: str | None) -> None:
     if package is None:
         raise ValueError("An explicitly selected app package is required.")
     if mode == "reset":
-        _checked_shell(adb, "cmd", "package", "compile", "--reset", package)
+        _checked_shell(adb, "cmd", "package", "compile", "--reset", package, timeout=240)
         return
     if mode not in ALLOWED_COMPILE_MODES:
         raise ValueError("Compile mode must be 'speed-profile' or 'speed'.")
-    _checked_shell(adb, "cmd", "package", "compile", "-m", mode, "-f", package)
+    _checked_shell(
+        adb, "cmd", "package", "compile", "-m", mode, "-f", package, timeout=240
+    )
+    try:
+        _checked_shell(
+            adb,
+            "cmd",
+            "package",
+            "compile",
+            "-m",
+            mode,
+            "--secondary-dex",
+            "-f",
+            package,
+            timeout=240,
+        )
+    except Exception:
+        pass
 
 
-def _restore_art_compile(adb: Any, _previous: Any, package: str | None) -> None:
+def _restore_art_compile(adb: Any, previous: Any, package: str | None) -> None:
     if package is None:
         raise ValueError("An explicitly selected app package is required.")
-    _checked_shell(adb, "cmd", "package", "compile", "--reset", package)
+    if previous in ALLOWED_COMPILE_MODES:
+        _checked_shell(
+            adb, "cmd", "package", "compile", "-m", str(previous), "-f", package, timeout=240
+        )
+        return
+    _checked_shell(adb, "cmd", "package", "compile", "--reset", package, timeout=240)
 
 
 def _verify_art_compile(adb: Any, expected: Any, package: str | None) -> bool:
     status = _read_dexopt_status(adb, package)
+    if expected == "speed":
+        return status == "speed"
     if expected in ALLOWED_COMPILE_MODES:
         return status.startswith("speed")
     return True
@@ -377,8 +630,20 @@ def _write_system_tracing(
     if value.get("looper_stats") == "disabled":
         _checked_shell(adb, "cmd", "looper_stats", "disable")
         _checked_shell(adb, "cmd", "looper_stats", "reset")
+        try:
+            _checked_shell(
+                adb, "cmd", "power", "set-adaptive-power-saver-enabled", "false"
+            )
+        except Exception:
+            pass
     else:
         _checked_shell(adb, "cmd", "looper_stats", "enable")
+        try:
+            _checked_shell(
+                adb, "cmd", "power", "set-adaptive-power-saver-enabled", "true"
+            )
+        except Exception:
+            pass
 
 
 def _verify_system_tracing(
@@ -410,6 +675,108 @@ def _verify_background_scans(
     adb: Any, expected: dict[str, str | None], _package: str | None
 ) -> bool:
     return _read_background_scans(adb, None) == expected
+
+
+def _read_whitelist_set(adb: Any) -> set[str]:
+    out = _checked_shell(adb, "cmd", "deviceidle", "whitelist").stdout
+    whitelisted: set[str] = set()
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        for part in parts:
+            if PACKAGE_ID_RE.fullmatch(part) is not None:
+                whitelisted.add(part)
+    return whitelisted
+
+
+def _read_call_path_for(adb: Any, packages: tuple[str, ...]) -> dict[str, Any]:
+    whitelisted = _read_whitelist_set(adb)
+    buckets = {pkg: _read_standby_bucket(adb, pkg) for pkg in packages}
+    return {
+        "packages": list(packages),
+        "already_whitelisted": sorted(pkg for pkg in packages if pkg in whitelisted),
+        "buckets": buckets,
+    }
+
+
+def _read_call_path_protection(adb: Any, _package: str | None) -> dict[str, Any]:
+    return _read_call_path_for(adb, ("com.google.android.dialer", "com.android.phone"))
+
+
+def _write_call_path_protection(
+    adb: Any, value: dict[str, Any], _package: str | None
+) -> None:
+    packages = [str(p) for p in value.get("packages", ())]
+    if value.get("action") == "protect":
+        for pkg in packages:
+            _validate_package(pkg)
+            _checked_shell(adb, "cmd", "deviceidle", "whitelist", f"+{pkg}")
+            try:
+                _checked_shell(adb, "am", "set-standby-bucket", pkg, "active")
+            except Exception:
+                pass
+        return
+    already = set(value.get("already_whitelisted", ()))
+    buckets = value.get("buckets") or {}
+    for pkg in packages:
+        _validate_package(pkg)
+        if pkg not in already:
+            _checked_shell(adb, "cmd", "deviceidle", "whitelist", f"-{pkg}")
+        prior_bucket = STANDBY_CODE_TO_NAME.get(str(buckets.get(pkg) or ""))
+        if prior_bucket in STANDBY_BUCKETS:
+            try:
+                _checked_shell(adb, "am", "set-standby-bucket", pkg, prior_bucket)
+            except Exception:
+                pass
+
+
+def _verify_call_path_protection(
+    adb: Any, expected: dict[str, Any], _package: str | None
+) -> bool:
+    whitelisted = _read_whitelist_set(adb)
+    packages = [str(p) for p in expected.get("packages", ())]
+    if expected.get("action") == "protect":
+        return all(pkg in whitelisted for pkg in packages)
+    already = set(expected.get("already_whitelisted", ()))
+    return all((pkg in whitelisted) == (pkg in already) for pkg in packages)
+
+
+def _read_rt_scheduler(adb: Any, _package: str | None) -> str | None:
+    return _read_single_setting(adb, "system", "rt_pkg_white_list")
+
+
+def _write_rt_scheduler(adb: Any, value: str | None, _package: str | None) -> None:
+    _write_single_setting(adb, "system", "rt_pkg_white_list", value)
+
+
+def _verify_rt_scheduler(adb: Any, expected: str | None, _package: str | None) -> bool:
+    return _read_rt_scheduler(adb, None) == expected
+
+
+def _read_hyperos_privacy(adb: Any, _package: str | None) -> dict[str, str | None]:
+    state: dict[str, str | None] = {}
+    for name, namespace, key in HYPEROS_PRIVACY_KEYS:
+        val = _read_single_setting(adb, namespace, key)
+        if val is not None:
+            state[name] = val
+    return state
+
+
+def _write_hyperos_privacy(
+    adb: Any, value: dict[str, str | None], _package: str | None
+) -> None:
+    key_map = {name: (ns, key) for name, ns, key in HYPEROS_PRIVACY_KEYS}
+    for name, val in value.items():
+        if name not in key_map:
+            raise ValueError(f"Unsupported HyperOS privacy key: {name}")
+        ns, key = key_map[name]
+        _write_single_setting(adb, ns, key, val)
+
+
+def _verify_hyperos_privacy(
+    adb: Any, expected: dict[str, str | None], _package: str | None
+) -> bool:
+    actual = _read_hyperos_privacy(adb, None)
+    return all(actual.get(k) == v for k, v in expected.items())
 
 
 def _animation_precondition(context: DeviceContext) -> tuple[bool, str]:
@@ -476,6 +843,30 @@ def _background_scans_precondition(context: DeviceContext) -> tuple[bool, str]:
     if context.capabilities.get("background_scans_off") is not True:
         return False, "Always-on Wi-Fi/BLE scan settings are unavailable on this device."
     return True, "Always-on Wi-Fi/BLE scan settings are readable."
+
+
+def _call_path_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("call_path_protection") is not True:
+        return False, "Doze battery whitelist or call-path apps were not detected."
+    return True, "Call-path battery whitelist is available."
+
+
+def _rt_scheduler_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("hyperos_rt_scheduler") is not True:
+        return False, "HyperOS rt_pkg_white_list is not present on this device."
+    return True, "HyperOS real-time scheduler whitelist is readable."
+
+
+def _privacy_trim_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("hyperos_privacy_trim") is not True:
+        return False, "HyperOS ad/log telemetry settings are not present on this device."
+    return True, "HyperOS ad/log settings are readable."
+
+
+def _cached_apps_freezer_precondition(context: DeviceContext) -> tuple[bool, str]:
+    if context.capabilities.get("cached_apps_freezer") is not True:
+        return False, "Android cached_apps_freezer setting is unavailable on this device."
+    return True, "Android cached_apps_freezer setting is readable."
 
 
 ACTION_REGISTRY: dict[str, Action] = {
@@ -564,11 +955,11 @@ ACTION_REGISTRY: dict[str, Action] = {
         action_id="background_restriction",
         title="Restrict background execution for this app",
         precondition=_appop_precondition,
-        read_current=_read_appop,
-        apply=_write_appop,
-        restore=_write_appop,
-        verify=_verify_appop,
-        setting=APP_OP,
+        read_current=_read_background_restriction,
+        apply=_write_background_restriction,
+        restore=_write_background_restriction,
+        verify=_verify_background_restriction,
+        setting="RUN_ANY_IN_BACKGROUND,RUN_IN_BACKGROUND,standby_bucket",
         operation="set",
         restore_kind="appop_mode",
         warning=(
@@ -640,6 +1031,70 @@ ACTION_REGISTRY: dict[str, Action] = {
             "normal Wi-Fi and Bluetooth still work whenever switched on. Persists across reboot."
         ),
     ),
+    "call_path_protection": Action(
+        action_id="call_path_protection",
+        title="Protect Dialer & Phone call path from Doze throttling",
+        precondition=_call_path_precondition,
+        read_current=_read_call_path_protection,
+        apply=_write_call_path_protection,
+        restore=_write_call_path_protection,
+        verify=_verify_call_path_protection,
+        setting="deviceidle whitelist + active standby bucket",
+        operation="set",
+        restore_kind="call_path_protection",
+        warning=(
+            "Keeps your phone/dialer apps exempted from Doze idle delays so incoming "
+            "calls are not held back. Persists across reboot."
+        ),
+    ),
+    "hyperos_rt_scheduler": Action(
+        action_id="hyperos_rt_scheduler",
+        title="Prioritize core UI & daily apps in HyperOS RT scheduler",
+        precondition=_rt_scheduler_precondition,
+        read_current=_read_rt_scheduler,
+        apply=_write_rt_scheduler,
+        restore=_write_rt_scheduler,
+        verify=_verify_rt_scheduler,
+        setting="rt_pkg_white_list",
+        operation="set",
+        restore_kind="single_setting_system",
+        warning=(
+            "Adds discovered launcher, SystemUI, dialer, settings, and keyboard to "
+            "HyperOS's real-time scheduler whitelist. Persists across reboot."
+        ),
+    ),
+    "hyperos_privacy_trim": Action(
+        action_id="hyperos_privacy_trim",
+        title="Disable HyperOS personalized ads & background log uploads",
+        precondition=_privacy_trim_precondition,
+        read_current=_read_hyperos_privacy,
+        apply=_write_hyperos_privacy,
+        restore=_write_hyperos_privacy,
+        verify=_verify_hyperos_privacy,
+        setting="personalized_ad_enabled,lock_screen_magazine_status,upload_log_pref,upload_debug_log_pref,OFFLINE_FIND_SCAN,bluetooth_support_xiao_ai_scan",
+        operation="set",
+        restore_kind="hyperos_privacy",
+        warning=(
+            "Turns off Xiaomi personalized ad tracking, lockscreen magazine flag, offline/XiaoAi scans, and "
+            "debug/usage log upload switches. Persists across reboot."
+        ),
+    ),
+    "cached_apps_freezer": Action(
+        action_id="cached_apps_freezer",
+        title="Enable Android Cached Apps Freezer (reduce background swap churn)",
+        precondition=_cached_apps_freezer_precondition,
+        read_current=_read_cached_apps_freezer,
+        apply=_write_cached_apps_freezer,
+        restore=_write_cached_apps_freezer,
+        verify=_verify_cached_apps_freezer,
+        setting="cached_apps_freezer",
+        operation="set",
+        restore_kind="single_setting",
+        warning=(
+            "Freezes cached background processes instead of leaving them ticking in zRAM swap, cutting "
+            "background CPU/swap churn while keeping instant resume. Persists across reboot."
+        ),
+    ),
 }
 
 
@@ -669,13 +1124,17 @@ def _restore_data(action: Action, old_value: Any) -> dict[str, Any]:
             raise ValueError("Animation journal entry is missing its exact original values.")
         return {"kind": "animation_scales", "keys": list(ANIMATION_KEYS)}
     if action.restore_kind == "appop_mode":
-        if old_value not in APP_OP_MODES:
+        valid_legacy = isinstance(old_value, str) and old_value in APP_OP_MODES
+        valid_bundle = isinstance(old_value, dict) and old_value.get("run_any") in APP_OP_MODES
+        if not (valid_legacy or valid_bundle):
             raise ValueError("App-op journal entry is missing its exact original mode.")
         return {"kind": "appop_mode", "operation": APP_OP}
     if action.restore_kind == "single_setting":
         return {"kind": "single_setting", "setting": action.setting}
+    if action.restore_kind == "single_setting_system":
+        return {"kind": "single_setting_system", "setting": action.setting}
     if action.restore_kind == "refresh_pair":
-        if not isinstance(old_value, dict) or set(old_value) != {"min_refresh_rate", "peak_refresh_rate"}:
+        if not isinstance(old_value, dict) or not {"min_refresh_rate", "peak_refresh_rate"} <= set(old_value):
             raise ValueError("Refresh-rate journal entry is missing its original values.")
         return {"kind": "refresh_pair"}
     if action.restore_kind == "speed_mode_pair":
@@ -700,6 +1159,14 @@ def _restore_data(action: Action, old_value: Any) -> dict[str, Any]:
         if not isinstance(old_value, dict) or set(old_value) != set(BACKGROUND_SCAN_KEYS):
             raise ValueError("Background scans journal entry is missing its original values.")
         return {"kind": "background_scans"}
+    if action.restore_kind == "call_path_protection":
+        if not isinstance(old_value, dict) or "packages" not in old_value:
+            raise ValueError("Call-path journal entry is missing protected package list.")
+        return {"kind": "call_path_protection"}
+    if action.restore_kind == "hyperos_privacy":
+        if not isinstance(old_value, dict) or not old_value:
+            raise ValueError("HyperOS privacy journal entry is missing prior values.")
+        return {"kind": "hyperos_privacy"}
     raise ValueError("Unknown restore operation.")
 
 
@@ -794,10 +1261,55 @@ def apply_action(
             "wifi_scan_always_enabled": "0",
             "ble_scan_always_enabled": "0",
         }
+    elif action_id == "call_path_protection":
+        if value is not None:
+            raise ValueError("Call-path protection does not accept a custom value.")
+        call_pkgs = tuple(
+            p
+            for p in (
+                context.capabilities.get("call_path_packages")
+                or ("com.google.android.dialer", "com.android.phone")
+            )
+            if PACKAGE_ID_RE.fullmatch(str(p)) is not None
+        )
+        requested = {"packages": list(call_pkgs), "action": "protect"}
+    elif action_id == "hyperos_rt_scheduler":
+        if value is not None:
+            raise ValueError("HyperOS RT scheduler does not accept a custom value.")
+        requested = None  # Computed after reading current rt_pkg_white_list.
+    elif action_id == "hyperos_privacy_trim":
+        if value is not None:
+            raise ValueError("HyperOS privacy trim does not accept a custom value.")
+        requested = None  # Computed from readable keys below.
+    elif action_id == "cached_apps_freezer":
+        if value not in {None, "enabled", "disabled", "default"}:
+            raise ValueError("Cached apps freezer must be 'enabled', 'disabled', or 'default'.")
+        requested = value or "enabled"
     else:
         raise ValueError("Action is not in the reversible allowlist.")
 
-    old_value = action.read_current(adb, package)
+    if action_id == "call_path_protection":
+        old_value = _read_call_path_for(adb, tuple(requested["packages"]))
+    else:
+        old_value = action.read_current(adb, package)
+
+    if action_id == "hyperos_rt_scheduler":
+        existing_items = [
+            item.strip() for item in (old_value or "").split(",") if item.strip()
+        ]
+        for core_pkg in context.capabilities.get("core_packages") or ():
+            if PACKAGE_ID_RE.fullmatch(str(core_pkg)) and core_pkg not in existing_items:
+                existing_items.append(core_pkg)
+        requested = ",".join(existing_items)
+    elif action_id == "hyperos_privacy_trim":
+        if not old_value:
+            return ActionResult(
+                action.action_id,
+                False,
+                False,
+                message="No readable HyperOS ad/telemetry keys were found.",
+            )
+        requested = {k: "0" for k in old_value}
     restore_operation = _restore_data(action, old_value)
     record = journal.create_pending(
         device_serial=context.device.serial,

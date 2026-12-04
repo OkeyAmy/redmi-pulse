@@ -140,10 +140,36 @@ def _discover_core_packages(adb: AdbClient) -> tuple[str, ...]:
     if ime_out and "/" in ime_out:
         add_pkg(ime_out.split("/", 1)[0].strip())
 
-    for fallback in ("com.android.systemui", "com.android.settings", "com.android.phone"):
+    for fallback in (
+        "com.android.systemui",
+        "com.android.settings",
+        "com.android.phone",
+        "com.google.android.gms",
+        "com.google.android.webview",
+        "com.android.vending",
+    ):
         if _probe_ok(adb, "pm", "path", fallback):
             add_pkg(fallback)
 
+    return tuple(candidates)
+
+
+def _discover_call_path_packages(adb: AdbClient) -> tuple[str, ...]:
+    """Discover the active dialer and telephony packages to protect from Doze."""
+    candidates: list[str] = []
+    role_out = _probe_ok(adb, "cmd", "role", "get-role-holders", "android.app.role.DIALER")
+    if role_out:
+        for match in _PACKAGE_RE.finditer(role_out):
+            pkg = match.group(1)
+            try:
+                clean = validate_package_id(pkg)
+            except ValueError:
+                continue
+            if clean not in candidates:
+                candidates.append(clean)
+    for fallback in ("com.google.android.dialer", "com.android.phone"):
+        if fallback not in candidates and _probe_ok(adb, "pm", "path", fallback):
+            candidates.append(fallback)
     return tuple(candidates)
 
 
@@ -206,6 +232,9 @@ def build_device_context(adb: AdbClient, device: Device) -> DeviceContext:
         _probe_ok(adb, "device_config", "get", "activity_manager", "max_cached_processes")
         is not None
     )
+    capabilities["cached_apps_freezer"] = (
+        _probe_ok(adb, "settings", "get", "global", "cached_apps_freezer") is not None
+    )
     capabilities["system_tracing_off"] = (
         _probe_ok(adb, "settings", "get", "global", "activity_starts_logging_enabled")
         is not None
@@ -215,6 +244,18 @@ def build_device_context(adb: AdbClient, device: Device) -> DeviceContext:
     capabilities["background_scans_off"] = (
         _probe_ok(adb, "settings", "get", "global", "wifi_scan_always_enabled") is not None
         and _probe_ok(adb, "settings", "get", "global", "ble_scan_always_enabled") is not None
+    )
+    call_pkgs = _discover_call_path_packages(adb)
+    capabilities["call_path_packages"] = call_pkgs
+    capabilities["call_path_protection"] = bool(
+        call_pkgs and _probe_ok(adb, "cmd", "deviceidle", "whitelist") is not None
+    )
+    rt_list = _probe_ok(adb, "settings", "get", "system", "rt_pkg_white_list")
+    capabilities["hyperos_rt_scheduler"] = bool(rt_list and rt_list.lower() != "null")
+    ad_pref = _probe_ok(adb, "settings", "get", "global", "personalized_ad_enabled")
+    dbg_log = _probe_ok(adb, "settings", "get", "secure", "upload_debug_log_pref")
+    capabilities["hyperos_privacy_trim"] = any(
+        val and val.lower() != "null" for val in (ad_pref, dbg_log)
     )
     capabilities["launchable_packages"] = _query_launchable_packages(adb)
     capabilities["core_packages"] = _discover_core_packages(adb)

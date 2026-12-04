@@ -149,10 +149,16 @@ class DeviceParserTests(unittest.TestCase):
                     ("settings", "get", "secure", "miui_refresh_rate"): "60\n",
                     ("settings", "get", "system", "speed_mode"): "0\n",
                     ("device_config", "get", "activity_manager", "max_cached_processes"): "16\n",
+                    ("settings", "get", "global", "cached_apps_freezer"): "enabled\n",
                     ("settings", "get", "global", "activity_starts_logging_enabled"): "1\n",
                     ("device_config", "get", "interaction_jank_monitor", "enabled"): "true\n",
                     ("settings", "get", "global", "wifi_scan_always_enabled"): "1\n",
                     ("settings", "get", "global", "ble_scan_always_enabled"): "1\n",
+                    ("cmd", "deviceidle", "whitelist"): "user,com.android.phone,1001\n",
+                    ("settings", "get", "system", "rt_pkg_white_list"): "com.whatsapp\n",
+                    ("settings", "get", "global", "personalized_ad_enabled"): "1\n",
+                    ("settings", "get", "secure", "upload_debug_log_pref"): "1\n",
+                    ("pm", "path", "com.google.android.gms"): "package:/product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk\n",
                     ("dumpsys", "display"): "supportedRefreshRates [120.0, 90.0, 60.0]\n",
                     ("cat", "/proc/meminfo"): "MemTotal: 8192000 kB\n",
                     ("cmd", "appops", "get", "com.android.settings", "RUN_ANY_IN_BACKGROUND"): "RUN_ANY_IN_BACKGROUND: allow\n",
@@ -191,8 +197,13 @@ class DeviceParserTests(unittest.TestCase):
         self.assertTrue(context.capabilities["run_any_in_background"])
         self.assertTrue(context.capabilities["art_compile"])
         self.assertTrue(context.capabilities["memory_oom_tuning"])
+        self.assertTrue(context.capabilities["cached_apps_freezer"])
         self.assertTrue(context.capabilities["system_tracing_off"])
         self.assertTrue(context.capabilities["background_scans_off"])
+        self.assertTrue(context.capabilities["call_path_protection"])
+        self.assertTrue(context.capabilities["hyperos_rt_scheduler"])
+        self.assertTrue(context.capabilities["hyperos_privacy_trim"])
+        self.assertIn("com.google.android.gms", context.capabilities["core_packages"])
         self.assertEqual(context.capabilities["launchable_packages"], ("com.android.settings",))
         self.assertIn("com.example.launcher", context.capabilities["core_packages"])
         self.assertIn("com.example.dialer", context.capabilities["core_packages"])

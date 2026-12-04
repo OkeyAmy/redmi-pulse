@@ -77,23 +77,50 @@ def _run_benchmark_workflow(
     from .benchmark import (
         choose_launchable_apps,
         collect_interactive_frames,
+        measure_swap_rate,
         run_launch_benchmark,
     )
     from .report import render_benchmark_report
 
-    package = choose_launchable_apps(client, input_fn=input_fn, output_fn=output_fn)
-    if package is None:
-        return 0
-
     output_fn("")
-    output_fn(f"Selected {package}. Choose a benchmark test:")
-    output_fn("  1  Cold launch (3 runs — force-stops this app between runs)")
-    output_fn("  2  Warm return (3 runs — switches Home and back)")
-    output_fn("  3  Interactive scroll frames (you scroll for 10 seconds)")
+    output_fn("Choose a benchmark test:")
+    output_fn("  1  Cold launch for an app (3 runs — force-stops app between runs)")
+    output_fn("  2  Warm return for an app (3 runs — switches Home and back)")
+    output_fn("  3  Interactive scroll frames for an app (you scroll for 10 seconds)")
+    output_fn("  4  Live zRAM swap thrashing rate (15 seconds, GiB/h — system-wide)")
     output_fn("  q  Cancel")
-    mode_choice = input_fn("Choose 1, 2, 3, or q: ").strip().lower()
+    mode_choice = input_fn("Choose 1, 2, 3, 4, or q: ").strip().lower()
     if mode_choice in {"q", "quit", "exit", ""}:
         output_fn("Cancelled. Nothing was changed.")
+        return 0
+
+    if mode_choice == "4":
+        output_fn("Measuring system-wide zRAM swap traffic for 15 seconds…")
+        swap_res = measure_swap_rate(client, seconds=15)
+        if not swap_res["available"]:
+            output_fn(f"Swap benchmark unavailable: {swap_res['reason']}")
+            return 0
+        swap_in = swap_res["swap_in_gib_h"]
+        swap_out = swap_res["swap_out_gib_h"]
+        output_fn(
+            f"Swap traffic ({swap_res['dt_seconds']}s window): "
+            f"swap-in {swap_in:.3f} GiB/h | swap-out {swap_out:.3f} GiB/h"
+        )
+        key = (device.serial, "__system__", "swap_out_gib_h")
+        prev = _SESSION_BENCHMARKS.get(key)
+        if prev is not None and prev > 0 and isinstance(swap_out, float):
+            delta = swap_out - prev
+            pct = (delta / prev) * 100.0
+            output_fn(
+                f"Session comparison (swap-out): {prev:.3f} GiB/h -> {swap_out:.3f} GiB/h "
+                f"({delta:+.3f} GiB/h, {pct:+.1f}%)"
+            )
+        elif isinstance(swap_out, float):
+            _SESSION_BENCHMARKS[key] = swap_out
+        return 0
+
+    package = choose_launchable_apps(client, input_fn=input_fn, output_fn=output_fn)
+    if package is None:
         return 0
 
     samples = []
@@ -230,11 +257,25 @@ def _build_dynamic_fix_menu(context: Any) -> list[tuple[str, str, str | None, bo
         ("memory_oom_tuning", "Tune ActivityManager OOM ranker & low-swap cleanup", None, False)
     )
     specs.append(
+        ("cached_apps_freezer", "Enable Android Cached Apps Freezer (stop background swap churn)", "enabled", False)
+    )
+    specs.append(
         ("system_tracing_off", "Disable system-server profiling & jank telemetry overhead", None, False)
     )
     specs.append(
         ("background_scans_off", "Disable always-on Wi-Fi & Bluetooth background scans", None, False)
     )
+    specs.append(
+        ("call_path_protection", "Protect Dialer & Phone call path from Doze throttling", None, False)
+    )
+    if context.capabilities.get("hyperos_rt_scheduler") is True:
+        specs.append(
+            ("hyperos_rt_scheduler", "Prioritize core UI apps in HyperOS RT scheduler", None, False)
+        )
+    if context.capabilities.get("hyperos_privacy_trim") is True:
+        specs.append(
+            ("hyperos_privacy_trim", "Disable HyperOS personalized ads & log uploads", None, False)
+        )
     specs.append(
         ("art_compile", "Compile a chosen app ahead-of-time (ART speed-profile)", "speed-profile", True)
     )
@@ -350,6 +391,7 @@ def _run_core_compile_workflow(
         return 0
 
     journal = LocalJournal()
+    compiled_count = 0
     for pkg in core_pkgs:
         output_fn(f"  Compiling {pkg} ({compile_mode})…")
         res = apply_action(
@@ -362,7 +404,9 @@ def _run_core_compile_workflow(
             confirm=lambda _d: True,
         )
         output_fn(f"    {res.message}")
-    return 0
+        if res.applied and res.verified:
+            compiled_count += 1
+    return compiled_count
 
 
 def _run_guided_boost_workflow(
@@ -401,10 +445,18 @@ def _run_guided_boost_workflow(
         steps.append(("hyperos_speed_mode", "1"))
     if context.capabilities.get("memory_oom_tuning") is True:
         steps.append(("memory_oom_tuning", None))
+    if context.capabilities.get("cached_apps_freezer") is True:
+        steps.append(("cached_apps_freezer", "enabled"))
     if context.capabilities.get("system_tracing_off") is True:
         steps.append(("system_tracing_off", None))
     if context.capabilities.get("background_scans_off") is True:
         steps.append(("background_scans_off", None))
+    if context.capabilities.get("call_path_protection") is True:
+        steps.append(("call_path_protection", None))
+    if context.capabilities.get("hyperos_rt_scheduler") is True:
+        steps.append(("hyperos_rt_scheduler", None))
+    if context.capabilities.get("hyperos_privacy_trim") is True:
+        steps.append(("hyperos_privacy_trim", None))
 
     applied_count = 0
     for action_id, value in steps:
@@ -423,15 +475,19 @@ def _run_guided_boost_workflow(
         except Exception as exc:
             output_fn(f"Skipped {action_id}: {exc}")
 
+    compiled_count = 0
     if context.capabilities.get("art_compile") is True and context.capabilities.get("core_packages"):
         if confirm(
-            "Also compile core UI/launcher/dialer/keyboard apps for faster launches?",
+            "Also compile core UI/launcher/dialer/keyboard/GMS apps for faster launches?",
             input_fn=input_fn,
             output_fn=output_fn,
         ):
-            _run_core_compile_workflow(client, device, input_fn, output_fn)
+            compiled_count = _run_core_compile_workflow(client, device, input_fn, output_fn)
 
-    output_fn(f"\nGuided Speed Boost finished ({applied_count} setting change(s) applied & verified).")
+    output_fn(
+        f"\nGuided Speed Boost finished ({applied_count} setting change(s) applied & verified; "
+        f"{compiled_count} core app(s) compiled)."
+    )
     return 0
 
 

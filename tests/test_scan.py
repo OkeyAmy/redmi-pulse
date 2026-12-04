@@ -205,6 +205,28 @@ class ScanParserTests(unittest.TestCase):
         # blindfold: spec — active rate is shown as reported, not as the requested setting.
         self.assertIn("active: 60 Hz", display.value)
 
+    def test_display_observation_reports_thermal_and_app_frame_rate_votes(self):
+        runner = FakeRunner(
+            {
+                ("settings", "get", "system", "min_refresh_rate"): ("90\n", 0, ""),
+                ("settings", "get", "system", "peak_refresh_rate"): ("90\n", 0, ""),
+                ("dumpsys", "display"): (
+                    "renderFrameRate 60.0\n"
+                    "supportedRefreshRates [90.0, 60.0]\n"
+                    "PRIORITY_THERMAL_LIMIT_REFRESH_RATE -> RenderVote\n",
+                    0,
+                    "",
+                ),
+            }
+        )
+        device = Device(serial="SERIAL-1", state="device")
+        observations = collect_scan(
+            AdbClient("adb", serial=device.serial, runner=runner), device
+        )
+        display = next(item for item in observations if item.key == "display.refresh_rate")
+        self.assertEqual(display.status, "likely")
+        self.assertIn("thermal limit vote active", display.value)
+
     def test_storage_probe_matches_data_user_zero_mount_on_android_16(self):
         runner = FakeRunner(
             {

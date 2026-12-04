@@ -22,9 +22,11 @@ class FakeAdb:
         self.fail_on = set(fail_on)
         self.override_reads = dict(override_reads or {})
         self.calls = []
+        self.timeouts = []
 
     def shell(self, *args, timeout=15):
         self.calls.append(tuple(args))
+        self.timeouts.append(timeout)
         command = tuple(args)
         if command in self.fail_on:
             return CommandResult(command, 1, "", "simulated failure", 1)
@@ -76,6 +78,34 @@ class FakeAdb:
             return CommandResult(command, 0, "Success\n", "", 1)
         if args[0] == "cmd" and len(args) == 3 and args[1] == "looper_stats":
             self.values["looper_stats"] = args[2]
+            return CommandResult(command, 0, "", "", 1)
+        if args[0] == "cmd" and args[1:3] == ("display", "get-match-content-frame-rate-pref"):
+            pref = self.values.get("match_content_frame_rate", "1")
+            return CommandResult(command, 0, f"Match content frame rate type: {pref}\n", "", 1)
+        if args[0] == "cmd" and args[1:3] == ("display", "set-match-content-frame-rate-pref"):
+            self.values["match_content_frame_rate"] = args[3]
+            return CommandResult(command, 0, "", "", 1)
+        if args[0] == "cmd" and args[1:3] == ("power", "set-adaptive-power-saver-enabled"):
+            self.values["adaptive_power_saver"] = args[3]
+            return CommandResult(command, 0, "", "", 1)
+        if args[0] == "cmd" and args[1:3] == ("deviceidle", "whitelist"):
+            wl = set(self.values.get("deviceidle_whitelist", set()))
+            if len(args) == 3:
+                out = "\n".join(f"user,{p},10000" for p in sorted(wl))
+                return CommandResult(command, 0, out + ("\n" if out else ""), "", 1)
+            arg = args[3]
+            if arg.startswith("+"):
+                wl.add(arg[1:])
+            elif arg.startswith("-"):
+                wl.discard(arg[1:])
+            self.values["deviceidle_whitelist"] = wl
+            return CommandResult(command, 0, "", "", 1)
+        if args[0] == "am" and args[1] == "get-standby-bucket":
+            bucket = self.values.get(("bucket", args[2]), "10")
+            return CommandResult(command, 0, f"{bucket}\n", "", 1)
+        if args[0] == "am" and args[1] == "set-standby-bucket":
+            name_to_code = {"active": "10", "working_set": "20", "frequent": "30", "rare": "40", "restricted": "45"}
+            self.values[("bucket", args[2])] = name_to_code.get(args[3], args[3])
             return CommandResult(command, 0, "", "", 1)
         if args[0] == "device_config":
             subcmd, namespace, key = args[1], args[2], args[3]
@@ -411,6 +441,10 @@ class ActionTests(unittest.TestCase):
                 "memory_oom_tuning",
                 "system_tracing_off",
                 "background_scans_off",
+                "call_path_protection",
+                "hyperos_rt_scheduler",
+                "hyperos_privacy_trim",
+                "cached_apps_freezer",
             },
         )
 
@@ -500,7 +534,7 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(adb.values["speed_mode"], "1")
         self.assertEqual(adb.values["speed_mode_enable"], "1")
 
-        for record in list(self.journal.pending()):
+        for record in reversed(list(self.journal.pending())):
             self.assertTrue(restore_action(adb, self.journal, record).verified)
 
         self.assertEqual(adb.values["miui_refresh_rate"], "60")
@@ -616,7 +650,7 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(adb.values["wifi_scan_always_enabled"], "0")
         self.assertEqual(adb.values["ble_scan_always_enabled"], "0")
 
-        for record in list(self.journal.pending()):
+        for record in reversed(list(self.journal.pending())):
             self.assertTrue(restore_action(adb, self.journal, record).verified)
 
         self.assertEqual(adb.values["activity_starts_logging_enabled"], "1")
@@ -635,6 +669,87 @@ class ActionTests(unittest.TestCase):
         self.assertFalse(failed.verified)
         self.assertEqual(fail_adb.values["ble_scan_always_enabled"], "1")
         self.assertEqual(self.journal.pending(), [])
+
+    def test_art_compile_uses_long_timeout_and_preserves_prior_compiled_mode(self):
+        pkg = "com.google.android.dialer"
+        ctx = device_context(art_compile=True)
+        adb = FakeAdb(values={("dexopt", pkg): "speed-profile"})
+
+        res = apply_action(
+            "art_compile", adb, ctx, self.journal, value="speed", package=pkg, confirm=lambda _d: True
+        )
+        self.assertTrue(res.verified)
+        compile_timeouts = [
+            t for call, t in zip(adb.calls, adb.timeouts)
+            if call[:3] == ("cmd", "package", "compile")
+        ]
+        self.assertTrue(compile_timeouts)
+        self.assertTrue(all(t >= 180 for t in compile_timeouts))
+        self.assertTrue(any("--secondary-dex" in call for call in adb.calls))
+
+        restored = restore_action(adb, self.journal, self.journal.pending()[0])
+        self.assertTrue(restored.verified)
+        self.assertEqual(adb.values[("dexopt", pkg)], "speed-profile")
+
+    def test_call_path_protection_rt_scheduler_and_privacy_trim_apply_and_undo(self):
+        ctx = device_context(
+            call_path_protection=True,
+            call_path_packages=("com.google.android.dialer", "com.android.phone"),
+            hyperos_rt_scheduler=True,
+            core_packages=("com.miui.home", "com.android.systemui"),
+            hyperos_privacy_trim=True,
+            cached_apps_freezer=True,
+        )
+        adb = FakeAdb(
+            values={
+                "deviceidle_whitelist": {"com.android.phone"},
+                ("bucket", "com.google.android.dialer"): "20",
+                ("bucket", "com.android.phone"): "10",
+                "rt_pkg_white_list": "com.whatsapp,com.miui.home",
+                "personalized_ad_enabled": "3",
+                "lock_screen_magazine_status": "1",
+                "upload_log_pref": "1",
+                "upload_debug_log_pref": "1",
+                "OFFLINE_FIND_SCAN": "1",
+                "bluetooth_support_xiao_ai_scan": "1",
+            }
+        )
+
+        cp = apply_action("call_path_protection", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(cp.verified)
+        self.assertIn("com.google.android.dialer", adb.values["deviceidle_whitelist"])
+        self.assertIn("com.android.phone", adb.values["deviceidle_whitelist"])
+
+        rt = apply_action("hyperos_rt_scheduler", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(rt.verified)
+        self.assertEqual(
+            adb.values["rt_pkg_white_list"],
+            "com.whatsapp,com.miui.home,com.android.systemui",
+        )
+
+        priv = apply_action("hyperos_privacy_trim", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(priv.verified)
+        self.assertEqual(adb.values["personalized_ad_enabled"], "0")
+        self.assertEqual(adb.values["upload_debug_log_pref"], "0")
+        self.assertEqual(adb.values["OFFLINE_FIND_SCAN"], "0")
+        self.assertEqual(adb.values["bluetooth_support_xiao_ai_scan"], "0")
+
+        frz = apply_action("cached_apps_freezer", adb, ctx, self.journal, value="enabled", confirm=lambda _d: True)
+        self.assertTrue(frz.verified)
+        self.assertEqual(adb.values["cached_apps_freezer"], "enabled")
+
+        for record in reversed(list(self.journal.pending())):
+            self.assertTrue(restore_action(adb, self.journal, record).verified)
+
+        # Phone was already whitelisted so it stays; dialer was added so it is removed.
+        self.assertNotIn("com.google.android.dialer", adb.values["deviceidle_whitelist"])
+        self.assertIn("com.android.phone", adb.values["deviceidle_whitelist"])
+        self.assertEqual(adb.values[("bucket", "com.google.android.dialer")], "20")
+        self.assertEqual(adb.values["rt_pkg_white_list"], "com.whatsapp,com.miui.home")
+        self.assertEqual(adb.values["personalized_ad_enabled"], "3")
+        self.assertEqual(adb.values["upload_debug_log_pref"], "1")
+        self.assertEqual(adb.values["OFFLINE_FIND_SCAN"], "1")
+        self.assertNotIn("cached_apps_freezer", adb.values)
 
 
 if __name__ == "__main__":

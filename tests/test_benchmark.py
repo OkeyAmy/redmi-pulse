@@ -2,6 +2,7 @@ import unittest
 
 from redmipulse.benchmark import (
     choose_launchable_apps,
+    measure_swap_rate,
     resolve_launch_component,
     resolve_component,
     run_cold_launch_samples,
@@ -290,6 +291,29 @@ class BenchmarkTests(unittest.TestCase):
             adb, input_fn=lambda _p: next(answers), output_fn=lambda _m: None
         )
         self.assertEqual(selected, "com.discord")
+
+    def test_measure_swap_rate_computes_gib_per_hour_from_vmstat_and_uptime(self):
+        class SwapAdb(FakeAdb):
+            def shell(self, *args, timeout=15):
+                self.calls.append((tuple(args), timeout))
+                if len(args) == 1 and "pswp" in args[0]:
+                    # 1024 pages in 10s -> 4 MiB/10s -> 1.40625 GiB/h (at 4096 B/page)
+                    return self.result(
+                        "pswpin 1000\n"
+                        "pswpout 2000\n"
+                        "100.00 50.00\n"
+                        "SEP\n"
+                        "pswpin 2024\n"
+                        "pswpout 4048\n"
+                        "110.00 55.00\n"
+                    )
+                return super().shell(*args, timeout=timeout)
+
+        res = measure_swap_rate(SwapAdb(), seconds=10)
+        self.assertTrue(res["available"])
+        self.assertEqual(res["dt_seconds"], 10.0)
+        self.assertAlmostEqual(res["swap_in_gib_h"], 1.406, places=3)
+        self.assertAlmostEqual(res["swap_out_gib_h"], 2.812, places=3)
 
 
 if __name__ == "__main__":

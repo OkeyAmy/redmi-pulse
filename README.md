@@ -44,11 +44,11 @@ Redmi Pulse probes your device at runtime instead of hardcoding values for a sin
 
 | Capability | How Redmi Pulse adapts |
 |---|---|
-| **Refresh rate (60 / 90 / 120 / 144 Hz)** | Reads your screen's `supportedRefreshRates` and `supportedModes` directly from `dumpsys display`. Offers only the exact rates your display actually supports (`90 Hz`, `120 Hz`, `144 Hz`, etc.) via HyperOS (`miui_refresh_rate`) or standard Android (`min_refresh_rate` / `peak_refresh_rate`). |
-| **RAM size (3–4 GB vs 6 GB vs 8+ GB)** | Reads `/proc/meminfo`. Low-RAM devices (`<= 4.5 GiB`) get 24-slot cached-process caps and a 25% low-swap proactive cleanup threshold; 8+ GB devices skip the 24-slot cap so multitasking isn't crippled while still enabling OOM re-ranking and proactive kills. |
-| **Low-level system overhead** | Probes whether `device_config`, `looper_stats`, `interaction_jank_monitor`, `binder_calls_stats`, and always-on Wi-Fi/BLE background scans are readable/writable before offering them, and snapshots every original value for Undo. |
-| **OEM / Android differences** | Detects HyperOS/MIUI controls (`miui_refresh_rate`, `speed_mode`) only when present; falls back cleanly to standard Android settings on Pixel, Samsung, Motorola, Nothing, etc. |
-| **Core apps (Launcher, Dialer, SMS, Keyboard)** | Discovers your phone's active HOME launcher, default Dialer, default SMS app, and active keyboard dynamically via Android roles and `package resolve-activity` instead of assuming fixed package names. |
+| **Refresh rate (60 / 90 / 120 / 144 Hz)** | Reads your screen's `supportedRefreshRates` and `supportedModes` directly from `dumpsys display`. Offers only the rates your display supports (`90 Hz`, `120 Hz`, `144 Hz`, etc.) via HyperOS (`miui_refresh_rate` + `min/peak/user_refresh_rate`) or standard Android (`min/peak_refresh_rate`), sets `cmd display set-match-content-frame-rate-pref 0` so video/app frame-rate votes don't pin the screen to 60 Hz, and reports `PRIORITY_THERMAL_LIMIT_REFRESH_RATE` / `PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE` votes during scans. |
+| **Swap-speeding stack & RAM tiering** | Reads `/proc/meminfo`. Low-RAM devices (`<= 4.5 GiB`) get 24-slot cached-process caps, `use_oom_re_ranking`, `proactive_kills_enabled`, `low_swap_threshold_percent=0.25`, and `bg_current_drain_auto_restrict_abusive_apps_enabled`; 8+ GB devices keep multitasking room while enabling OOM re-ranking and proactive cleanup. Pairs with `cached_apps_freezer`, 3-layer `background_restriction` (`RUN_ANY_IN_BACKGROUND`, `RUN_IN_BACKGROUND`, `restricted` standby bucket), and a live **15-second swap-rate (`GiB/h`) benchmark** reading `/proc/vmstat`. |
+| **Low-level system & HyperOS overhead** | Probes whether `device_config`, `looper_stats`, `interaction_jank_monitor`, `binder_calls_stats`, `adaptive_power_saver`, always-on Wi-Fi/BLE/offline/XiaoAi scans, HyperOS RT scheduler (`rt_pkg_white_list`), call-path Doze whitelist (`Dialer` & `Phone`), and HyperOS privacy/log switches are readable/writable before offering them, and snapshots every original value for Undo. |
+| **OEM / Android differences** | Detects HyperOS/MIUI controls (`miui_refresh_rate`, `speed_mode`, `rt_pkg_white_list`, Xiaomi ad/log keys) only when present; falls back cleanly to standard Android settings on Pixel, Samsung, Motorola, Nothing, etc. |
+| **Core apps & runtimes** | Discovers your phone's active HOME launcher, default Dialer, default SMS app, active keyboard, SystemUI, Settings, Phone, GMS, WebView, and Play Store dynamically, and compiles primary + `--secondary-dex` with a 4-minute ADB compile timeout (so slow SoCs never false-timeout) while preserving original `speed`/`speed-profile` state on undo. |
 | **Thermal vs HAL health** | Separates stale framework thermal cache from live HAL sensor temperatures (`SKIN`, `CPU`, `BATTERY`), flagging when a stuck thermal status is throttling your phone or blocking background app compilation (`bg-dexopt`). |
 
 ---
@@ -186,6 +186,7 @@ If you already use **Shizuku** (`rish`), you can run the standalone on-phone she
    bash redmi_pulse_on_phone.sh boost     # adaptive Hz + animations + blur + OOM/tracing/scan boost
    bash redmi_pulse_on_phone.sh compile   # ART compile core apps (speed-profile or speed) or any app
    bash redmi_pulse_on_phone.sh restrict  # restrict background work on a chosen heavy app
+   bash redmi_pulse_on_phone.sh swap      # measure live 15s zRAM swap rate (GiB/h)
    bash redmi_pulse_on_phone.sh undo      # restore all saved settings
    ```
 
@@ -213,18 +214,20 @@ If you already use **Shizuku** (`rish`), you can run the standalone on-phone she
 
 When you run `python redmi_boost.py`, it performs a **read-only scan**, displays a **Diagnosis Card** highlighting what may be slowing *your* phone down, saves a private Markdown report under `~/.redmi-pulse/reports/`, and shows the interactive menu:
 
-1. **Guided Speed Boost (recommended)** — Walks you one-by-one through every reversible tweak supported by your phone:
+1. **Guided Speed Boost (recommended)** — Walks you one-by-one through every reversible tweak supported by your phone (`redmi_boost.py` is the thin launcher for `redmipulse/`):
    - Lowering animations to `0.5×`
    - Disabling window blurs & wallpaper zoom
-   - Unlocking your display's highest supported Hz (`90 Hz`, `120 Hz`, or `144 Hz`)
+   - Unlocking your display's highest supported Hz (`90 Hz`, `120 Hz`, or `144 Hz`) + `user_refresh_rate` + `cmd display set-match-content-frame-rate-pref 0`
    - Enabling HyperOS Speed Mode (if present)
-   - Tuning ActivityManager's OOM re-ranker & proactive low-swap cleanup (adapts to your RAM size)
-   - Disabling background Looper/Binder/Jank profiling overhead inside `system_server`
-   - Disabling always-on background Wi-Fi & Bluetooth scans
-   - Optionally ART-compiling your discovered core apps (`speed-profile` or `speed`)
-2. **Choose an individual safe fix** — Pick any single tweak above (including `0.0×` instant animations, `speed` or `speed-profile` ART compilation, or background restriction `RUN_ANY_IN_BACKGROUND ignore` on a chosen app).
-3. **Compile core phone apps (ART speed-profile or speed)** — Compiles your phone's discovered launcher, dialer, SMS app, keyboard, SystemUI, and Settings ahead-of-time (`cmd package compile -m speed-profile|speed -f`). Especially helpful when thermal bugs or updates leave apps running uncompiled (`verify`).
-4. **Benchmark an app (with before/after comparison)** — Search or pick any installed app (type e.g. `whats`, `disc`, `chrome` to filter!) and measure **Cold launch (n=3)**, **Warm return (n=3)**, or **Interactive scroll frames** (`dumpsys gfxinfo`). If you benchmark the same app again later in the session after applying fixes, Redmi Pulse prints the exact `Before -> After` delta in milliseconds and percentage.
+   - Tuning ActivityManager's OOM re-ranker & proactive low-swap cleanup (`memory_oom_tuning`) + enabling Android's Cached Apps Freezer (`cached_apps_freezer`) to cut zRAM swap thrashing
+   - Disabling background Looper/Binder/Jank profiling & adaptive power-saver throttling (`system_tracing_off`)
+   - Disabling always-on background Wi-Fi & Bluetooth scans (`background_scans_off`)
+   - Protecting your Dialer & Phone apps from Doze standby delays (`call_path_protection`)
+   - Adding core UI apps to HyperOS's real-time scheduler whitelist (`hyperos_rt_scheduler`) and trimming HyperOS personalized ads, offline/XiaoAi scans & log uploads (`hyperos_privacy_trim`)
+   - Optionally ART-compiling discovered launcher, dialer, SMS, keyboard, SystemUI, Settings, GMS, WebView, and Play Store (`speed-profile` or `speed` + `--secondary-dex`, with a 4-minute compile timeout so large packages never fail with a false 15s timeout)
+2. **Choose an individual safe fix** — Pick any single tweak above (including `0.0×` instant animations, `speed` or `speed-profile` ART compilation, or 3-layer background restriction: `RUN_ANY_IN_BACKGROUND ignore` + `RUN_IN_BACKGROUND ignore` + `restricted` standby bucket on a chosen app).
+3. **Compile core phone apps (ART speed-profile or speed)** — Compiles your phone's discovered core apps and shared runtimes ahead-of-time (`cmd package compile -m speed-profile|speed -f` plus `--secondary-dex`). Especially helpful when thermal bugs or updates leave apps running uncompiled (`verify`).
+4. **Benchmark an app or live swap rate (with before/after comparison)** — Search or pick any installed app (type e.g. `whats`, `disc`, `chrome` to filter!) to measure **Cold launch (n=3)**, **Warm return (n=3)**, or **Interactive scroll frames** (`dumpsys gfxinfo`), OR choose option **`4`** (**Live zRAM swap thrashing rate**, 15s system-wide `GiB/h` from `/proc/vmstat` — also available via `bash redmi_pulse_on_phone.sh swap`). If you benchmark the same app again later in the session after applying fixes, Redmi Pulse prints the exact `Before -> After` delta in milliseconds and percentage.
 5. **Undo a previous change** — Shows all active changes recorded for your phone, letting you restore one change or restore everything back to its exact original values.
 6. **Re-scan phone** — Re-runs the read-only health check.
 
@@ -265,6 +268,11 @@ Redmi Pulse prints the exact error and will not kill another ADB process automat
 
 - Redmi Pulse cannot add physical RAM or bypass controls that strictly require root.
 - Some vendor skins accept a preference via `settings put` but override it in firmware; Redmi Pulse checks effective state where possible (such as active refresh rate vs. requested rate) and reports mismatches honestly.
+- **Why a 90/120 Hz screen still steps down to 60 Hz sometimes:**
+  1. **Idle VRR:** HyperOS/Android panels drop to `60 Hz` after ~1.1 seconds when the screen is static and ramp back to `90/120 Hz` on touch.
+  2. **Content frame-rate matching:** Video or 60 fps apps can vote `PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE -> (60, 60)`. Redmi Pulse sets `cmd display set-match-content-frame-rate-pref 0` + `user_refresh_rate` when unlocking higher Hz to suppress content downgrades.
+  3. **Thermal cap:** When the skin sensor warms up (`SkinThermalStatusObserver`), firmware raises `PRIORITY_THERMAL_LIMIT_REFRESH_RATE`, capping the display at `60 Hz` until it cools. Non-root shells cannot remove vendor thermal limits (and `cmd display set-user-preferred-display-mode` rejects shell UID 2000 with `SecurityException`). Redmi Pulse's scan explicitly reports thermal and app frame-rate votes whenever present.
+- **Intentionally excluded unsafe commands:** `redmi-pulse` never exposes `pm uninstall`, `pm clear`, `pm suspend`, `pm disable-user`, or `setprop`, so aggressive bloat-suspension or transient `setprop debug.hwui.renderer` tweaks stay strictly outside `redmi-pulse`'s safe allowlist.
 - Benchmark runs under heavy thermal throttling (`Thermal Status >= 2`) are marked **Inconclusive** so you aren't misled by noisy numbers.
 - No single run proves a permanent speed-up; compare repeated medians under similar battery and temperature conditions.
 
