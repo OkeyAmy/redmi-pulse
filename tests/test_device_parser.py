@@ -210,6 +210,42 @@ class DeviceParserTests(unittest.TestCase):
         self.assertIn("com.example.ime", context.capabilities["core_packages"])
         self.assertIn("com.android.systemui", context.capabilities["core_packages"])
 
+    def test_build_device_context_marks_unavailable_capabilities_false_on_non_xiaomi_device(self):
+        from redmipulse.adb import AdbClient
+
+        class GenericRunner:
+            def __call__(self, args, timeout=15):
+                args = tuple(args)
+                command = args[4:]
+                if command[:1] == ("device_config",):
+                    return CommandResult(args, 1, "", "SecurityException", 1)
+                if command[:2] == ("cmd", "deviceidle"):
+                    return CommandResult(args, 1, "", "unavailable", 1)
+                outputs = {
+                    ("settings", "get", "secure", "miui_refresh_rate"): "null\n",
+                    ("settings", "get", "system", "speed_mode"): "null\n",
+                    ("settings", "get", "system", "rt_pkg_white_list"): "null\n",
+                    ("settings", "get", "global", "personalized_ad_enabled"): "null\n",
+                    ("settings", "get", "secure", "upload_debug_log_pref"): "null\n",
+                    ("dumpsys", "display"): "supportedRefreshRates [60.0]\n",
+                    ("cat", "/proc/meminfo"): "MemTotal: 4096000 kB\n",
+                }
+                return CommandResult(args, 0, outputs.get(command, "null\n"), "", 1)
+
+        device = parse_devices("List of devices attached\nGENERIC-0001 device\n")[0]
+        context = build_device_context(
+            AdbClient("adb", serial=device.serial, runner=GenericRunner()), device
+        )
+        self.assertFalse(context.capabilities["miui_refresh_rate"])
+        self.assertFalse(context.capabilities["standard_refresh_rate"])
+        self.assertFalse(context.capabilities["hyperos_speed_mode"])
+        self.assertFalse(context.capabilities["memory_oom_tuning"])
+        self.assertFalse(context.capabilities["system_tracing_off"])
+        self.assertFalse(context.capabilities["call_path_protection"])
+        self.assertFalse(context.capabilities["hyperos_rt_scheduler"])
+        self.assertFalse(context.capabilities["hyperos_privacy_trim"])
+        self.assertEqual(context.capabilities["supported_refresh_rates"], (60,))
+
 
 if __name__ == "__main__":
     unittest.main()

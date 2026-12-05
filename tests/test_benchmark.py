@@ -292,28 +292,71 @@ class BenchmarkTests(unittest.TestCase):
         )
         self.assertEqual(selected, "com.discord")
 
-    def test_measure_swap_rate_computes_gib_per_hour_from_vmstat_and_uptime(self):
+    def test_measure_swap_rate_contract_two_math_cases_and_error_boundaries(self):
         class SwapAdb(FakeAdb):
+            def __init__(self, stdout="", returncode=0, stderr="", raise_err=None):
+                super().__init__()
+                self._stdout = stdout
+                self._rc = returncode
+                self._stderr = stderr
+                self._raise = raise_err
+
             def shell(self, *args, timeout=15):
                 self.calls.append((tuple(args), timeout))
-                if len(args) == 1 and "pswp" in args[0]:
-                    # 1024 pages in 10s -> 4 MiB/10s -> 1.40625 GiB/h (at 4096 B/page)
-                    return self.result(
-                        "pswpin 1000\n"
-                        "pswpout 2000\n"
-                        "100.00 50.00\n"
-                        "SEP\n"
-                        "pswpin 2024\n"
-                        "pswpout 4048\n"
-                        "110.00 55.00\n"
-                    )
-                return super().shell(*args, timeout=timeout)
+                if self._raise is not None:
+                    raise self._raise
+                return self.result(self._stdout, returncode=self._rc, stderr=self._stderr)
 
-        res = measure_swap_rate(SwapAdb(), seconds=10)
-        self.assertTrue(res["available"])
-        self.assertEqual(res["dt_seconds"], 10.0)
-        self.assertAlmostEqual(res["swap_in_gib_h"], 1.406, places=3)
-        self.assertAlmostEqual(res["swap_out_gib_h"], 2.812, places=3)
+        # Case 1: 1024 pages in / 2048 pages out over 10.0s -> 1.406 / 2.812 GiB/h
+        adb1 = SwapAdb(
+            "pswpin 1000\npswpout 2000\n100.00 50.00\nSEP\n"
+            "pswpin 2024\npswpout 4048\n110.00 55.00\n"
+        )
+        res1 = measure_swap_rate(adb1, seconds=10)
+        self.assertEqual(len(adb1.calls), 1)
+        cmd_str, cmd_timeout = adb1.calls[0][0][0], adb1.calls[0][1]
+        self.assertIn("/proc/vmstat", cmd_str)
+        self.assertIn("/proc/uptime", cmd_str)
+        self.assertIn("sleep 10", cmd_str)
+        self.assertIn("SEP", cmd_str)
+        self.assertGreaterEqual(cmd_timeout, 25)
+        self.assertTrue(res1["available"])
+        self.assertEqual(res1["dt_seconds"], 10.0)
+        self.assertAlmostEqual(res1["swap_in_gib_h"], 1.406, places=3)
+        self.assertAlmostEqual(res1["swap_out_gib_h"], 2.812, places=3)
+
+        # Case 2: 3072 pages in / 768 pages out over 15.0s -> 2.812 / 0.703 GiB/h
+        adb2 = SwapAdb(
+            "pswpin 500\npswpout 100\n200.00 10.00\nSEP\n"
+            "pswpin 3572\npswpout 868\n215.00 12.00\n"
+        )
+        res2 = measure_swap_rate(adb2, seconds=15)
+        self.assertTrue(res2["available"])
+        self.assertEqual(res2["dt_seconds"], 15.0)
+        self.assertAlmostEqual(res2["swap_in_gib_h"], 2.812, places=3)
+        self.assertAlmostEqual(res2["swap_out_gib_h"], 0.703, places=3)
+
+        # Input bounds must fail closed before calling ADB.
+        for bad_seconds in (0, 121):
+            with self.subTest(bad_seconds=bad_seconds):
+                with self.assertRaises(ValueError):
+                    measure_swap_rate(SwapAdb(), seconds=bad_seconds)
+
+        # Error and malformed-output paths must return available=False, never fabricate 0.
+        failure_cases = (
+            ("nonzero_exit", SwapAdb("", returncode=1, stderr="permission denied")),
+            ("missing_sep", SwapAdb("pswpin 1\npswpout 1\n10.0 1.0\n")),
+            ("missing_pswpin", SwapAdb("pswpout 1\n10.0 1.0\nSEP\npswpin 2\npswpout 2\n20.0 2.0\n")),
+            ("dt_too_short", SwapAdb("pswpin 1\npswpout 1\n10.0 1.0\nSEP\npswpin 2\npswpout 2\n10.2 1.0\n")),
+            ("timeout_exc", SwapAdb(raise_err=TimeoutError("swap timed out"))),
+        )
+        for label, bad_adb in failure_cases:
+            with self.subTest(case=label):
+                out = measure_swap_rate(bad_adb, seconds=5)
+                self.assertFalse(out["available"])
+                self.assertIsNone(out["swap_in_gib_h"])
+                self.assertIsNone(out["swap_out_gib_h"])
+                self.assertTrue(out["reason"])
 
 
 if __name__ == "__main__":

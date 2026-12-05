@@ -341,6 +341,31 @@ def parse_supported_refresh_rates(text: str | None) -> tuple[int, ...]:
     return tuple(sorted(rates))
 
 
+def _extract_active_display_votes(text: str | None) -> str:
+    """Return only the current DisplayModeDirector votes block, not historical vote logs."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "mVotesByDisplay:":
+            start_idx = idx
+    if start_idx is None:
+        for idx, line in enumerate(lines):
+            if line.strip() == "mVotes:":
+                start_idx = idx
+    if start_idx is None:
+        return ""
+
+    base_indent = len(lines[start_idx]) - len(lines[start_idx].lstrip())
+    collected = [lines[start_idx]]
+    for line in lines[start_idx + 1 :]:
+        if line.strip() and (len(line) - len(line.lstrip())) <= base_indent:
+            break
+        collected.append(line)
+    return "\n".join(collected)
+
+
 def _display_observation(adb: AdbClient) -> Observation:
     minimum, min_error = _probe(adb, "settings", "get", "system", "min_refresh_rate")
     peak, peak_error = _probe(adb, "settings", "get", "system", "peak_refresh_rate")
@@ -361,12 +386,9 @@ def _display_observation(adb: AdbClient) -> Observation:
     requests = [rate for rate in (requested_min, requested_peak) if rate is not None]
     mismatch = bool(requests and max(requests) > active)
     under_max = bool(supported and max(supported) > round(active))
-    thermal_cap_vote = bool(
-        display and "PRIORITY_THERMAL_LIMIT_REFRESH_RATE" in display
-    )
-    app_60_vote = bool(
-        display and "PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE" in display
-    )
+    active_votes = _extract_active_display_votes(display)
+    thermal_cap_vote = "PRIORITY_THERMAL_LIMIT_REFRESH_RATE" in active_votes
+    app_60_vote = "PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE" in active_votes
     requested_text = ", ".join(f"{rate:g} Hz" for rate in requests) or "not reported"
     miui_part = f"; miui_refresh_rate: {miui_rate:g} Hz" if miui_rate is not None else ""
     supported_part = (

@@ -205,27 +205,70 @@ class ScanParserTests(unittest.TestCase):
         # blindfold: spec — active rate is shown as reported, not as the requested setting.
         self.assertIn("active: 60 Hz", display.value)
 
-    def test_display_observation_reports_thermal_and_app_frame_rate_votes(self):
-        runner = FakeRunner(
-            {
-                ("settings", "get", "system", "min_refresh_rate"): ("90\n", 0, ""),
-                ("settings", "get", "system", "peak_refresh_rate"): ("90\n", 0, ""),
-                ("dumpsys", "display"): (
-                    "renderFrameRate 60.0\n"
-                    "supportedRefreshRates [90.0, 60.0]\n"
-                    "PRIORITY_THERMAL_LIMIT_REFRESH_RATE -> RenderVote\n",
-                    0,
-                    "",
-                ),
-            }
-        )
+    def test_display_observation_reads_active_votes_and_ignores_historical_votes(self):
         device = Device(serial="SERIAL-1", state="device")
-        observations = collect_scan(
-            AdbClient("adb", serial=device.serial, runner=runner), device
+
+        # Historical thermal vote earlier in the day, but clean current mVotesByDisplay at 90 Hz:
+        # must NOT falsely report a thermal limit cap.
+        historical_only_dump = (
+            '  DisplayDeviceInfo{"Built-in Screen": modeId 1, renderFrameRate 90.0, supportedRefreshRates [90.0, 60.0]}\n'
+            "  12-05 12:00:00.000  Display 0:\n"
+            "  mVotes:\n"
+            "      PRIORITY_THERMAL_LIMIT_REFRESH_RATE -> RenderVote{ mMaxRefreshRate=60.0 }\n"
+            "  mVotesByDisplay:\n"
+            "    -1:\n"
+            "      PRIORITY_MIUI_REFRESH_RATE -> RenderVote{ mMinRefreshRate=0.0, mMaxRefreshRate=90.0 }\n"
+            "  SensorObserver\n"
+            "    mIsProxActive=false\n"
         )
-        display = next(item for item in observations if item.key == "display.refresh_rate")
-        self.assertEqual(display.status, "likely")
-        self.assertIn("thermal limit vote active", display.value)
+        obs_clean = collect_scan(
+            AdbClient(
+                "adb",
+                serial=device.serial,
+                runner=FakeRunner(
+                    {
+                        ("settings", "get", "system", "min_refresh_rate"): ("90\n", 0, ""),
+                        ("settings", "get", "system", "peak_refresh_rate"): ("90\n", 0, ""),
+                        ("dumpsys", "display"): (historical_only_dump, 0, ""),
+                    }
+                ),
+            ),
+            device,
+        )
+        clean_display = next(item for item in obs_clean if item.key == "display.refresh_rate")
+        self.assertEqual(clean_display.status, "observed")
+        self.assertNotIn("thermal limit vote active", clean_display.value)
+        self.assertNotIn("app frame-rate vote active", clean_display.value)
+
+        # Active thermal + app frame-rate votes inside current mVotesByDisplay while at 60 Hz:
+        active_cap_dump = (
+            '  DisplayDeviceInfo{"Built-in Screen": modeId 2, renderFrameRate 60.0, supportedRefreshRates [90.0, 60.0]}\n'
+            "  mVotesByDisplay:\n"
+            "    -1:\n"
+            "      PRIORITY_MIUI_REFRESH_RATE -> RenderVote{ mMinRefreshRate=0.0, mMaxRefreshRate=90.0 }\n"
+            "      PRIORITY_APP_REQUEST_RENDER_FRAME_RATE_RANGE -> RenderVote{ mMaxRefreshRate=60.0 }\n"
+            "      PRIORITY_THERMAL_LIMIT_REFRESH_RATE -> RenderVote{ mMaxRefreshRate=60.0 }\n"
+            "  SensorObserver\n"
+            "    PRIORITY_THERMAL_LIMIT_REFRESH_RATE\n"
+        )
+        obs_capped = collect_scan(
+            AdbClient(
+                "adb",
+                serial=device.serial,
+                runner=FakeRunner(
+                    {
+                        ("settings", "get", "system", "min_refresh_rate"): ("90\n", 0, ""),
+                        ("settings", "get", "system", "peak_refresh_rate"): ("90\n", 0, ""),
+                        ("dumpsys", "display"): (active_cap_dump, 0, ""),
+                    }
+                ),
+            ),
+            device,
+        )
+        capped_display = next(item for item in obs_capped if item.key == "display.refresh_rate")
+        self.assertEqual(capped_display.status, "likely")
+        self.assertIn("thermal limit vote active", capped_display.value)
+        self.assertIn("app frame-rate vote active", capped_display.value)
 
     def test_storage_probe_matches_data_user_zero_mount_on_android_16(self):
         runner = FakeRunner(
