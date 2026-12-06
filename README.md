@@ -245,7 +245,7 @@ python redmi_boost.py --plain     # Disable terminal colors
 
 ---
 
-## Troubleshooting
+## Troubleshooting & FAQ
 
 ### "No phones are listed yet"
 - Use a USB cable that supports data (not charging-only).
@@ -256,8 +256,30 @@ python redmi_boost.py --plain     # Disable terminal colors
 ### "Needs permission" (`unauthorized`)
 Unlock the phone and tap **Allow USB debugging**. Redmi Pulse never attempts to bypass Android's authorization dialog.
 
-### Setting fails with `SecurityException` on Xiaomi / HyperOS
-On some Xiaomi/HyperOS builds, changing settings via ADB requires enabling **Developer options → USB debugging (Security settings)** in addition to standard USB debugging.
+### How do I enable ADB settings writes? (`exit status 255` / `SecurityException` on `settings put`)
+On **Xiaomi / Redmi / POCO (HyperOS & MIUI)** phones, standard **USB debugging** only lets ADB *read* settings, tune `device_config`, and compile apps — Xiaomi requires a second toggle before `settings put` writes work:
+
+1. **Unlock Developer options** (if not already visible):
+   - Open **Settings → About phone** and tap **OS version** (HyperOS) or **MIUI version** (MIUI) **7 times** until *"You are now a developer"* appears.
+2. **Turn on both debugging switches:**
+   - Open **Settings → Additional settings → Developer options**.
+   - Turn ON **USB debugging**.
+   - Scroll right below it and turn ON **USB debugging (Security settings)** (*"Grant permissions and simulate input via USB debugging"*).
+3. **Accept Xiaomi's 3 countdown warnings** by tapping **Next / Accept** on each popup.
+   - *Xiaomi note:* Some MIUI/HyperOS builds require a **SIM card inserted** and being **signed into a Mi / Xiaomi Account** once in order to flip **USB debugging (Security settings)** on (once enabled, it stays enabled).
+4. **If using Wireless Debugging (Termux / Shizuku):**
+   - Keep **Wireless debugging** enabled in the same menu; **USB debugging (Security settings)** still controls whether `settings put` is allowed over Wireless ADB on HyperOS/MIUI.
+
+**Other Android brands:**
+- **OPPO / Realme / OnePlus (ColorOS / OxygenOS):** **Developer options → Disable permission monitoring** (near the bottom) → turn **ON**, then reconnect USB.
+- **Vivo / iQOO (Funtouch / OriginOS):** **Developer options → USB debugging (Security settings)** (or **Allow simulated input**).
+- **Google Pixel / Samsung / Motorola / Nothing:** Standard **USB debugging** (or **Wireless debugging**) already allows `settings put` — no extra switch needed.
+
+**Verify it worked:** Unplug and reconnect USB (or reconnect Wireless ADB) and run:
+```bash
+python redmi_boost.py boost
+```
+The first step (`animation_scale`) should report `Change applied and read back successfully.` instead of `exit status 255`.
 
 ### ADB server / port conflict
 Redmi Pulse prints the exact error and will not kill another ADB process automatically.
