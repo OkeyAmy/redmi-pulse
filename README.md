@@ -266,7 +266,7 @@ On **Xiaomi / Redmi / POCO (HyperOS & MIUI)** phones, standard **USB debugging**
    - Turn ON **USB debugging**.
    - Scroll right below it and turn ON **USB debugging (Security settings)** (*"Grant permissions and simulate input via USB debugging"*).
 3. **Accept Xiaomi's 3 countdown warnings** by tapping **Next / Accept** on each popup.
-   - *Xiaomi note:* Some MIUI/HyperOS builds require a **SIM card inserted** and being **signed into a Mi / Xiaomi Account** once in order to flip **USB debugging (Security settings)** on (once enabled, it stays enabled).
+   - *Xiaomi note:* Some MIUI/HyperOS builds require a **SIM card inserted** and being **signed into a Mi / Xiaomi Account** once in order to flip **USB debugging (Security settings)** on. Note also that **Wireless debugging** resets to OFF when the phone reboots, and on some HyperOS/MIUI builds **USB debugging (Security settings)** can reset after a reboot or OS update and may need to be toggled back on.
 4. **If using Wireless Debugging (Termux / Shizuku):**
    - Keep **Wireless debugging** enabled in the same menu; **USB debugging (Security settings)** still controls whether `settings put` is allowed over Wireless ADB on HyperOS/MIUI.
 
@@ -280,6 +280,16 @@ On **Xiaomi / Redmi / POCO (HyperOS & MIUI)** phones, standard **USB debugging**
 python redmi_boost.py boost
 ```
 The first step (`animation_scale`) should report `Change applied and read back successfully.` instead of `exit status 255`.
+
+### What resets after a phone reboot (and what persists)?
+Android clears runtime-only framework flags whenever the phone restarts, while settings-database changes stay saved:
+- **Resets on reboot** *(re-run `python redmi_boost.py boost` or `bash redmi_pulse_on_phone.sh boost` after restarting)*:
+  - `memory_oom_tuning` (`device_config` ActivityManager OOM ranker, `proactive_kills_enabled`, `low_swap_threshold_percent`, `max_cached_processes`)
+  - `system_tracing_off` runtime flags (`cmd looper_stats disable`, `interaction_jank_monitor`, adaptive power saver)
+  - **Wireless debugging** (always turns off on reboot on Android; some HyperOS builds/updates also reset **USB debugging (Security settings)**)
+- **Persists across reboots:**
+  - `settings` tweaks (animation scales, window blur toggle, wallpaper zoom, refresh rate + `match-content-frame-rate-pref`, HyperOS Speed Mode, Cached Apps Freezer, Wi-Fi/BLE scan toggles, RT scheduler whitelist, privacy/ad/log flags)
+  - `call_path_protection` (Doze whitelist), per-app `background_restriction`, and ART compilation (until an app updates on the Play Store)
 
 ### ADB server / port conflict
 Redmi Pulse prints the exact error and will not kill another ADB process automatically.
