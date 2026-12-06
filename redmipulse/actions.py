@@ -6,8 +6,35 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from redmipulse.adb import AdbCommandError
 from redmipulse.journal import JournalRecord, LocalJournal, pending_mutations
 from redmipulse.models import ActionResult, Device, DeviceContext
+
+
+ART_COMPILE_TIMEOUT = 360
+HEAVY_RUNTIME_PACKAGES = frozenset(
+    {
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.google.android.webview",
+        "com.android.webview",
+    }
+)
+SETTINGS_WRITE_ACTIONS = frozenset(
+    {
+        "animation_scale",
+        "disable_window_blurs",
+        "wallpaper_animation",
+        "miui_refresh_rate",
+        "display_refresh_rate",
+        "hyperos_speed_mode",
+        "cached_apps_freezer",
+        "system_tracing_off",
+        "background_scans_off",
+        "hyperos_rt_scheduler",
+        "hyperos_privacy_trim",
+    }
+)
 
 
 PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
@@ -523,12 +550,14 @@ def _apply_art_compile(adb: Any, mode: str, package: str | None) -> None:
     if package is None:
         raise ValueError("An explicitly selected app package is required.")
     if mode == "reset":
-        _checked_shell(adb, "cmd", "package", "compile", "--reset", package, timeout=240)
+        _checked_shell(
+            adb, "cmd", "package", "compile", "--reset", package, timeout=ART_COMPILE_TIMEOUT
+        )
         return
     if mode not in ALLOWED_COMPILE_MODES:
         raise ValueError("Compile mode must be 'speed-profile' or 'speed'.")
     _checked_shell(
-        adb, "cmd", "package", "compile", "-m", mode, "-f", package, timeout=240
+        adb, "cmd", "package", "compile", "-m", mode, "-f", package, timeout=ART_COMPILE_TIMEOUT
     )
     try:
         _checked_shell(
@@ -541,7 +570,7 @@ def _apply_art_compile(adb: Any, mode: str, package: str | None) -> None:
             "--secondary-dex",
             "-f",
             package,
-            timeout=240,
+            timeout=ART_COMPILE_TIMEOUT,
         )
     except Exception:
         pass
@@ -552,10 +581,20 @@ def _restore_art_compile(adb: Any, previous: Any, package: str | None) -> None:
         raise ValueError("An explicitly selected app package is required.")
     if previous in ALLOWED_COMPILE_MODES:
         _checked_shell(
-            adb, "cmd", "package", "compile", "-m", str(previous), "-f", package, timeout=240
+            adb,
+            "cmd",
+            "package",
+            "compile",
+            "-m",
+            str(previous),
+            "-f",
+            package,
+            timeout=ART_COMPILE_TIMEOUT,
         )
         return
-    _checked_shell(adb, "cmd", "package", "compile", "--reset", package, timeout=240)
+    _checked_shell(
+        adb, "cmd", "package", "compile", "--reset", package, timeout=ART_COMPILE_TIMEOUT
+    )
 
 
 def _verify_art_compile(adb: Any, expected: Any, package: str | None) -> bool:
@@ -710,10 +749,12 @@ def _write_call_path_protection(
         for pkg in packages:
             _validate_package(pkg)
             _checked_shell(adb, "cmd", "deviceidle", "whitelist", f"+{pkg}")
-            try:
-                _checked_shell(adb, "am", "set-standby-bucket", pkg, "active")
-            except Exception:
-                pass
+            cur_bucket = _read_standby_bucket(adb, pkg)
+            if cur_bucket is not None and cur_bucket.isdigit() and int(cur_bucket) > 10:
+                try:
+                    _checked_shell(adb, "am", "set-standby-bucket", pkg, "active")
+                except Exception:
+                    pass
         return
     already = set(value.get("already_whitelisted", ()))
     buckets = value.get("buckets") or {}
@@ -1183,6 +1224,17 @@ def _validate_refresh_rate_value(value: str | None, context: DeviceContext) -> s
     return value
 
 
+def _is_settings_permission_error(error: Exception) -> bool:
+    if not isinstance(error, AdbCommandError) or error.result.returncode != 255:
+        return False
+    args = tuple(str(arg) for arg in error.result.args)
+    stderr = error.result.stderr or ""
+    return ("settings" in args) or any(
+        token in stderr
+        for token in ("WRITE_SECURE_SETTINGS", "SecurityException", "Permission denial")
+    )
+
+
 def apply_action(
     action_id: str,
     adb: Any,
@@ -1298,7 +1350,11 @@ def apply_action(
             item.strip() for item in (old_value or "").split(",") if item.strip()
         ]
         for core_pkg in context.capabilities.get("core_packages") or ():
-            if PACKAGE_ID_RE.fullmatch(str(core_pkg)) and core_pkg not in existing_items:
+            if (
+                PACKAGE_ID_RE.fullmatch(str(core_pkg))
+                and core_pkg not in HEAVY_RUNTIME_PACKAGES
+                and core_pkg not in existing_items
+            ):
                 existing_items.append(core_pkg)
         requested = ",".join(existing_items)
     elif action_id == "hyperos_privacy_trim":
@@ -1350,16 +1406,30 @@ def apply_action(
             raise RuntimeError("The setting read-back did not match the requested value.")
     except Exception as error:
         rollback_ok = False
+        unchanged = False
         try:
             action.restore(adb, old_value, package)
             rollback_ok = action.verify(adb, old_value, package)
         except Exception:
             rollback_ok = False
-        if rollback_ok:
+        if not rollback_ok:
+            try:
+                unchanged = bool(action.verify(adb, old_value, package))
+            except Exception:
+                unchanged = False
+        if rollback_ok or unchanged:
             journal.mark_completed(record.record_id)
         message = f"Change failed: {error}"
         if rollback_ok:
             message += " The original value was restored."
+        elif unchanged and _is_settings_permission_error(error):
+            message += (
+                " Nothing was changed on the phone. On Xiaomi/Redmi/POCO phones, enable "
+                "Settings -> Additional settings -> Developer options -> "
+                "USB debugging (Security settings) to allow ADB settings changes."
+            )
+        elif unchanged:
+            message += " Original state is intact; no pending undo left."
         else:
             message += " Restore is still pending; use recovery before another scan."
         return ActionResult(

@@ -353,7 +353,7 @@ def _run_core_compile_workflow(
     input_fn: InputFn,
     output_fn: OutputFn,
 ) -> int:
-    from .actions import apply_action
+    from .actions import HEAVY_RUNTIME_PACKAGES, apply_action
     from .device import build_device_context
     from .journal import LocalJournal
 
@@ -372,7 +372,7 @@ def _run_core_compile_workflow(
         output_fn(f"  • {pkg}")
     output_fn("Choose ART compilation mode for these core apps:")
     output_fn("  1  speed-profile (balanced — compiles frequently used code)")
-    output_fn("  2  speed (maximum — full ahead-of-time native machine code)")
+    output_fn("  2  speed (maximum — full ahead-of-time native machine code; heavy runtimes stay speed-profile)")
     output_fn("  q  Cancel")
     mode_choice = input_fn("Choose 1, 2, or q: ").strip().lower()
     if mode_choice == "1":
@@ -393,13 +393,23 @@ def _run_core_compile_workflow(
     journal = LocalJournal()
     compiled_count = 0
     for pkg in core_pkgs:
-        output_fn(f"  Compiling {pkg} ({compile_mode})…")
+        effective_mode = (
+            "speed-profile"
+            if compile_mode == "speed" and pkg in HEAVY_RUNTIME_PACKAGES
+            else compile_mode
+        )
+        note = (
+            "speed-profile — large shared runtime capped from speed to avoid timeout/bloat"
+            if effective_mode != compile_mode
+            else effective_mode
+        )
+        output_fn(f"  Compiling {pkg} ({note})…")
         res = apply_action(
             "art_compile",
             client,
             context,
             journal,
-            value=compile_mode,
+            value=effective_mode,
             package=pkg,
             confirm=lambda _d: True,
         )
@@ -415,7 +425,7 @@ def _run_guided_boost_workflow(
     input_fn: InputFn,
     output_fn: OutputFn,
 ) -> int:
-    from .actions import apply_action
+    from .actions import SETTINGS_WRITE_ACTIONS, apply_action
     from .device import build_device_context
     from .journal import LocalJournal
 
@@ -459,7 +469,13 @@ def _run_guided_boost_workflow(
         steps.append(("hyperos_privacy_trim", None))
 
     applied_count = 0
+    settings_writes_blocked = False
     for action_id, value in steps:
+        if settings_writes_blocked and action_id in SETTINGS_WRITE_ACTIONS:
+            output_fn(
+                f"Skipped {action_id}: settings writes require USB debugging (Security settings)."
+            )
+            continue
         try:
             res = apply_action(
                 action_id,
@@ -472,6 +488,17 @@ def _run_guided_boost_workflow(
             output_fn(res.message)
             if res.applied and res.verified:
                 applied_count += 1
+            elif (
+                action_id in SETTINGS_WRITE_ACTIONS
+                and not res.applied
+                and "USB debugging (Security settings)" in res.message
+            ):
+                settings_writes_blocked = True
+                output_fn(
+                    "Note: This Xiaomi/Redmi/POCO phone blocked ADB `settings put` "
+                    "(enable Developer options -> USB debugging (Security settings) and re-run "
+                    "for display/animation/scan tweaks). Continuing with fixes that work without it…"
+                )
         except Exception as exc:
             output_fn(f"Skipped {action_id}: {exc}")
 

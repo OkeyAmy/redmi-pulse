@@ -9,6 +9,7 @@ from redmipulse.cli import (
     Services,
     _build_dynamic_fix_menu,
     _run_benchmark_workflow,
+    _run_core_compile_workflow,
     _run_guided_boost_workflow,
     _run_undo_workflow,
     main,
@@ -280,6 +281,93 @@ class CliFlowTests(unittest.TestCase):
         rc_bad = _run_benchmark_workflow(BadSwapAdb(), device, lambda _p: "4", bad_lines.append)
         self.assertEqual(rc_bad, 0)
         self.assertTrue(any("Swap benchmark unavailable" in l for l in bad_lines))
+
+    def test_guided_boost_stops_prompting_settings_after_exit_255_and_continues_allowed_fixes(self):
+        ctx = device_context(
+            animation_scales=True,
+            disable_window_blurs=True,
+            wallpaper_animation=True,
+            miui_refresh_rate=True,
+            supported_refresh_rates=(60, 90),
+            hyperos_speed_mode=True,
+            memory_oom_tuning=True,
+            cached_apps_freezer=True,
+            system_tracing_off=True,
+            background_scans_off=True,
+            call_path_protection=True,
+            call_path_packages=("com.google.android.dialer", "com.android.phone"),
+            hyperos_rt_scheduler=True,
+            core_packages=("com.miui.home",),
+            hyperos_privacy_trim=True,
+            total_ram_gib=3.56,
+            art_compile=False,
+        )
+        adb = FakeAdb(
+            values={
+                ("global", "window_animation_scale"): "1.0",
+                ("global", "transition_animation_scale"): "1.0",
+                ("global", "animator_duration_scale"): "1.0",
+                "deviceidle_whitelist": set(),
+                ("bucket", "com.google.android.dialer"): "20",
+                ("bucket", "com.android.phone"): "5",
+            },
+            fail_settings_put_255=True,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            journal = LocalJournal(Path(tmpdir))
+            prompts = []
+            outputs = []
+            # Only 3 prompts should happen: (1) animation_scale -> blocked, (2) memory_oom_tuning -> y,
+            # (3) call_path_protection -> y. All other 9 settings actions are skipped without prompting!
+            answers = iter(["y", "y", "y"])
+
+            def prompt_fn(text):
+                prompts.append(text)
+                return next(answers)
+
+            with patch("redmipulse.device.build_device_context", return_value=ctx), patch(
+                "redmipulse.journal.LocalJournal", return_value=journal
+            ):
+                rc = _run_guided_boost_workflow(adb, ctx.device, prompt_fn, outputs.append)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 3)
+            self.assertEqual(len(journal.pending()), 2)
+            self.assertEqual(
+                {r.action_id for r in journal.pending()},
+                {"memory_oom_tuning", "call_path_protection"},
+            )
+            self.assertTrue(any("USB debugging (Security settings)" in l for l in outputs))
+            self.assertTrue(any("2 setting change(s) applied & verified" in l for l in outputs))
+
+    def test_core_compile_workflow_caps_heavy_shared_runtimes_to_speed_profile(self):
+        ctx = device_context(
+            art_compile=True,
+            core_packages=("com.miui.home", "com.google.android.gms", "com.android.vending"),
+        )
+        adb = FakeAdb(
+            values={
+                ("dexopt", "com.miui.home"): "verify",
+                ("dexopt", "com.google.android.gms"): "verify",
+                ("dexopt", "com.android.vending"): "verify",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            journal = LocalJournal(Path(tmpdir))
+            lines = []
+            answers = iter(["2", "y"])
+            with patch("redmipulse.device.build_device_context", return_value=ctx), patch(
+                "redmipulse.journal.LocalJournal", return_value=journal
+            ):
+                compiled = _run_core_compile_workflow(
+                    adb, ctx.device, lambda _p: next(answers), lines.append
+                )
+
+            self.assertEqual(compiled, 3)
+            self.assertEqual(adb.values[("dexopt", "com.miui.home")], "speed")
+            self.assertEqual(adb.values[("dexopt", "com.google.android.gms")], "speed-profile")
+            self.assertEqual(adb.values[("dexopt", "com.android.vending")], "speed-profile")
+            self.assertTrue(any("capped from speed" in l for l in lines))
 
 
 if __name__ == "__main__":

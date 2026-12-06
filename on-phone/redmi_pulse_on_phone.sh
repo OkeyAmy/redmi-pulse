@@ -370,6 +370,9 @@ apply_boost() {
       save_original "ORIG_RT_LIST" "$cur_rt_list"
       local merged="$cur_rt_list" cp
       for cp in $(detect_core_packages); do
+        case "$cp" in
+          com.google.android.gms|com.android.vending|com.google.android.webview|com.android.webview) continue ;;
+        esac
         if [[ ",$merged," != *",$cp,"* ]]; then
           merged="${merged},$cp"
         fi
@@ -434,9 +437,15 @@ compile_menu() {
         return 0
       fi
       for p in $core_pkgs; do
+        local pkg_cflag="$cflag"
+        case "$p" in
+          com.google.android.gms|com.android.vending|com.google.android.webview|com.android.webview)
+            [[ "$cflag" == "speed" ]] && pkg_cflag="speed-profile"
+            ;;
+        esac
         printf 'Compiling %-42s ' "$p"
-        run_sh "cmd package compile -m $cflag -f $p" 2>&1 | tr -d '\r'
-        run_sh "cmd package compile -m $cflag --secondary-dex -f $p" >/dev/null 2>&1 || true
+        run_sh "cmd package compile -m $pkg_cflag -f $p" 2>&1 | tr -d '\r'
+        run_sh "cmd package compile -m $pkg_cflag --secondary-dex -f $p" >/dev/null 2>&1 || true
       done
       ;;
     2)

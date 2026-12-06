@@ -16,7 +16,7 @@ from redmipulse.actions import (
     restrict_background,
     restore_action,
 )
-from redmipulse.adb import AdbTimeoutError
+from redmipulse.adb import AdbCommandError, AdbTimeoutError
 from redmipulse.journal import ActionJournal, LocalJournal
 from redmipulse.models import CommandResult, Device, DeviceContext
 
@@ -40,12 +40,14 @@ class FakeAdb:
         fail_on=(),
         override_reads=None,
         min_compile_timeout=None,
+        fail_settings_put_255=False,
     ):
         self.serial = "FAKE-DEVICE-12345"
         self.values = dict(values or {})
         self.fail_on = set(fail_on)
         self.override_reads = dict(override_reads or {})
         self.min_compile_timeout = min_compile_timeout
+        self.fail_settings_put_255 = fail_settings_put_255
         self.calls = []
         self.timeouts = []
 
@@ -55,6 +57,16 @@ class FakeAdb:
         self.timeouts.append(timeout)
         if command in self.fail_on:
             return CommandResult(command, 1, "", "simulated failure", 1)
+        if self.fail_settings_put_255 and args[:2] == ("settings", "put"):
+            raise AdbCommandError(
+                CommandResult(
+                    ("adb", "-s", self.serial, "shell", *command),
+                    255,
+                    "",
+                    "SecurityException: Permission denial: WRITE_SECURE_SETTINGS",
+                    1,
+                )
+            )
 
         if args[0] == "settings":
             assert len(args) >= 4, f"Malformed settings command: {command!r}"
@@ -299,10 +311,15 @@ class ActionTests(unittest.TestCase):
         self.assertFalse(any(call[:2] == ("settings", "put") for call in adb.calls))
 
     def test_failed_write_rolls_back_and_keeps_journal_recoverable_if_rollback_fails(self):
-        failed_write = ("settings", "put", "global", "window_animation_scale", "0.5")
+        # First key mutates to "0.5", second key write fails, AND restore of first key fails:
+        # device state genuinely changed from old_value, so journal MUST remain pending.
+        failed_write = ("settings", "put", "global", "transition_animation_scale", "0.5")
         failed_restore = ("settings", "put", "global", "window_animation_scale", "1")
         adb = FakeAdb(
-            values={("global", "window_animation_scale"): "1"},
+            values={
+                ("global", "window_animation_scale"): "1",
+                ("global", "transition_animation_scale"): "1",
+            },
             fail_on=(failed_write, failed_restore),
         )
 
@@ -316,8 +333,28 @@ class ActionTests(unittest.TestCase):
         )
 
         self.assertFalse(result.verified)
+        self.assertEqual(adb.values[("global", "window_animation_scale")], "0.5")
         self.assertEqual(len(self.journal.pending()), 1)
         self.assertIn(failed_restore, adb.calls)
+
+    def test_settings_put_exit_255_clears_pending_journal_and_explains_security_settings(self):
+        adb = FakeAdb(
+            values={("global", "window_animation_scale"): "1.0"},
+            fail_settings_put_255=True,
+        )
+        result = apply_action(
+            "animation_scale",
+            adb,
+            self.context,
+            self.journal,
+            value="0.5",
+            confirm=lambda _details: True,
+        )
+        self.assertFalse(result.applied)
+        self.assertFalse(result.verified)
+        self.assertIn("USB debugging (Security settings)", result.message)
+        self.assertEqual(self.journal.pending(), [])
+        self.assertEqual(adb.values[("global", "window_animation_scale")], "1.0")
 
     def test_failed_write_is_rolled_back_when_restore_succeeds(self):
         failed_write = ("settings", "put", "global", "window_animation_scale", "0.5")
@@ -755,6 +792,11 @@ class ActionTests(unittest.TestCase):
         )
         self.assertTrue(res.applied and res.verified)
         compile_calls = [call for call in adb.calls if call[:3] == ("cmd", "package", "compile")]
+        compile_timeouts = [
+            t for call, t in zip(adb.calls, adb.timeouts)
+            if call[:3] == ("cmd", "package", "compile")
+        ]
+        self.assertTrue(all(t >= 300 for t in compile_timeouts))
         self.assertTrue(any("--secondary-dex" in call for call in compile_calls))
         # Must restore by recompiling back to 'speed-profile', never wiping with --reset.
         restored = restore_action(adb, self.journal, self.journal.pending()[0])
@@ -787,14 +829,20 @@ class ActionTests(unittest.TestCase):
             call_path_protection=True,
             call_path_packages=("com.google.android.dialer", "com.android.phone"),
             hyperos_rt_scheduler=True,
-            core_packages=("com.miui.home", "com.android.systemui"),
+            core_packages=(
+                "com.miui.home",
+                "com.android.systemui",
+                "com.google.android.gms",
+                "com.android.vending",
+                "com.google.android.webview",
+            ),
             hyperos_privacy_trim=True,
         )
         adb = FakeAdb(
             values={
                 "deviceidle_whitelist": {"com.android.phone"},
                 ("bucket", "com.google.android.dialer"): "20",
-                ("bucket", "com.android.phone"): "10",
+                ("bucket", "com.android.phone"): "5",  # EXEMPTED must not be overwritten
                 ("system", "rt_pkg_white_list"): "com.whatsapp,com.miui.home",
                 ("global", "personalized_ad_enabled"): "3",
                 ("secure", "lock_screen_magazine_status"): "1",
@@ -808,10 +856,13 @@ class ActionTests(unittest.TestCase):
         cp = apply_action("call_path_protection", adb, ctx, self.journal, confirm=lambda _d: True)
         self.assertTrue(cp.verified)
         self.assertIn("com.google.android.dialer", adb.values["deviceidle_whitelist"])
+        self.assertEqual(adb.values[("bucket", "com.google.android.dialer")], "10")
+        self.assertEqual(adb.values[("bucket", "com.android.phone")], "5")
+        self.assertNotIn(("am", "set-standby-bucket", "com.android.phone", "active"), adb.calls)
 
         rt = apply_action("hyperos_rt_scheduler", adb, ctx, self.journal, confirm=lambda _d: True)
         self.assertTrue(rt.verified)
-        # Must not duplicate com.miui.home which was already listed.
+        # Must not duplicate com.miui.home or add heavy shared runtimes (gms/vending/webview).
         self.assertEqual(
             adb.values[("system", "rt_pkg_white_list")],
             "com.whatsapp,com.miui.home,com.android.systemui",
