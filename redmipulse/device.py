@@ -154,6 +154,28 @@ def _discover_core_packages(adb: AdbClient) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _discover_ad_bloat_packages(adb: AdbClient) -> tuple[str, ...]:
+    """Return installed non-essential ad, telemetry, and carousel daemons (never user/system core apps)."""
+    candidates = (
+        "com.miui.msa.global",
+        "com.miui.analytics",
+        "com.miui.daemon",
+        "com.miui.android.fashiongallery",
+        "com.mi.appfinder",
+        "com.xiaomi.mipicks",
+        "com.xiaomi.discover",
+        "com.xiaomi.aicr",
+        "com.facebook.services",
+        "com.facebook.system",
+        "com.facebook.appmanager",
+    )
+    found: list[str] = []
+    for pkg in candidates:
+        if _probe_ok(adb, "pm", "path", pkg):
+            found.append(pkg)
+    return tuple(found)
+
+
 def _discover_call_path_packages(adb: AdbClient) -> tuple[str, ...]:
     """Discover the active dialer and telephony packages to protect from Doze."""
     candidates: list[str] = []
@@ -232,9 +254,16 @@ def build_device_context(adb: AdbClient, device: Device) -> DeviceContext:
         _probe_ok(adb, "device_config", "get", "activity_manager", "max_cached_processes")
         is not None
     )
-    capabilities["cached_apps_freezer"] = (
-        _probe_ok(adb, "settings", "get", "global", "cached_apps_freezer") is not None
-    )
+    freezer_setting = _probe_ok(adb, "settings", "get", "global", "cached_apps_freezer")
+    powmillet = _probe_ok(adb, "getprop", "persist.sys.powmillet.enable")
+    if (powmillet or "").strip().lower() == "true":
+        capabilities["cached_apps_freezer"] = False
+        capabilities["cached_apps_freezer_blocked_reason"] = (
+            "Overridden by Xiaomi powmillet (persist.sys.powmillet.enable=true); "
+            "ActivityManager keeps use_freezer=false."
+        )
+    else:
+        capabilities["cached_apps_freezer"] = freezer_setting is not None
     capabilities["system_tracing_off"] = (
         _probe_ok(adb, "settings", "get", "global", "activity_starts_logging_enabled")
         is not None
@@ -251,11 +280,23 @@ def build_device_context(adb: AdbClient, device: Device) -> DeviceContext:
         call_pkgs and _probe_ok(adb, "cmd", "deviceidle", "whitelist") is not None
     )
     rt_list = _probe_ok(adb, "settings", "get", "system", "rt_pkg_white_list")
-    capabilities["hyperos_rt_scheduler"] = bool(rt_list and rt_list.lower() != "null")
+    turbosched = _probe_ok(adb, "getprop", "persist.sys.turbosched.enable")
+    if (turbosched or "").strip().lower() in {"false", "0"}:
+        capabilities["hyperos_rt_scheduler"] = False
+        capabilities["hyperos_rt_scheduler_blocked_reason"] = (
+            "HyperOS TurboSched is disabled in firmware (persist.sys.turbosched.enable=false)."
+        )
+    else:
+        capabilities["hyperos_rt_scheduler"] = bool(rt_list and rt_list.lower() != "null")
     ad_pref = _probe_ok(adb, "settings", "get", "global", "personalized_ad_enabled")
     dbg_log = _probe_ok(adb, "settings", "get", "secure", "upload_debug_log_pref")
     capabilities["hyperos_privacy_trim"] = any(
         val and val.lower() != "null" for val in (ad_pref, dbg_log)
+    )
+    ad_bloat = _discover_ad_bloat_packages(adb)
+    capabilities["ad_bloat_packages"] = ad_bloat
+    capabilities["ad_bloat_containment"] = bool(
+        ad_bloat and capabilities["run_any_in_background"] is True
     )
     capabilities["launchable_packages"] = _query_launchable_packages(adb)
     capabilities["core_packages"] = _discover_core_packages(adb)

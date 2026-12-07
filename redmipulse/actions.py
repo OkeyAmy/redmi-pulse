@@ -180,6 +180,8 @@ def _checked_shell(adb: Any, *args: str, timeout: int = 15) -> Any:
         pass
     elif root == "am" and len(args) == 3 and args[1] == "get-standby-bucket":
         _validate_package(args[2])
+    elif root == "am" and len(args) == 3 and args[1] == "force-stop":
+        _validate_package(args[2])
     elif (
         root == "am"
         and len(args) == 4
@@ -449,18 +451,34 @@ def _verify_miui_refresh(
 ) -> bool:
     actual = _read_miui_refresh(adb, None)
     if not isinstance(expected, dict):
-        return (
+        base_ok = (
             actual["miui_refresh_rate"] == expected
             and actual["min_refresh_rate"] == expected
             and actual["peak_refresh_rate"] == expected
             and actual["user_refresh_rate"] == expected
         )
-    return (
+        if not base_ok:
+            return False
+        if (
+            isinstance(expected, str)
+            and expected.isdigit()
+            and int(expected) > 60
+            and actual["match_content_frame_rate"] is not None
+        ):
+            return actual["match_content_frame_rate"] == "0"
+        return True
+    base_ok = (
         actual["miui_refresh_rate"] == expected.get("miui_refresh_rate")
         and actual["min_refresh_rate"] == expected.get("min_refresh_rate")
         and actual["peak_refresh_rate"] == expected.get("peak_refresh_rate")
         and actual["user_refresh_rate"] == expected.get("user_refresh_rate")
     )
+    if not base_ok:
+        return False
+    expected_match = expected.get("match_content_frame_rate")
+    if expected_match in {"0", "1", "2"} and actual["match_content_frame_rate"] is not None:
+        return actual["match_content_frame_rate"] == expected_match
+    return True
 
 
 def _read_display_refresh(adb: Any, _package: str | None) -> dict[str, str | None]:
@@ -502,11 +520,26 @@ def _verify_display_refresh(
 ) -> bool:
     actual = _read_display_refresh(adb, None)
     if isinstance(expected, str):
-        return actual["min_refresh_rate"] == expected and actual["peak_refresh_rate"] == expected
-    return (
+        base_ok = actual["min_refresh_rate"] == expected and actual["peak_refresh_rate"] == expected
+        if not base_ok:
+            return False
+        if (
+            expected.isdigit()
+            and int(expected) > 60
+            and actual["match_content_frame_rate"] is not None
+        ):
+            return actual["match_content_frame_rate"] == "0"
+        return True
+    base_ok = (
         actual["min_refresh_rate"] == expected.get("min_refresh_rate")
         and actual["peak_refresh_rate"] == expected.get("peak_refresh_rate")
     )
+    if not base_ok:
+        return False
+    expected_match = expected.get("match_content_frame_rate")
+    if expected_match in {"0", "1", "2"} and actual["match_content_frame_rate"] is not None:
+        return actual["match_content_frame_rate"] == expected_match
+    return True
 
 
 def _read_speed_mode(adb: Any, _package: str | None) -> dict[str, str | None]:
@@ -905,9 +938,105 @@ def _privacy_trim_precondition(context: DeviceContext) -> tuple[bool, str]:
 
 
 def _cached_apps_freezer_precondition(context: DeviceContext) -> tuple[bool, str]:
+    blocked_reason = context.capabilities.get("cached_apps_freezer_blocked_reason")
+    if isinstance(blocked_reason, str) and blocked_reason:
+        return False, blocked_reason
     if context.capabilities.get("cached_apps_freezer") is not True:
         return False, "Android cached_apps_freezer setting is unavailable on this device."
     return True, "Android cached_apps_freezer setting is readable."
+
+
+def _read_ad_bloat_for(adb: Any, packages: tuple[str, ...]) -> dict[str, Any]:
+    run_any: dict[str, str] = {}
+    run_in: dict[str, str] = {}
+    buckets: dict[str, str] = {}
+    for pkg in packages:
+        run_any[pkg] = _read_appop(adb, pkg)
+        ri = _read_appop_named(adb, pkg, "RUN_IN_BACKGROUND")
+        if ri is not None:
+            run_in[pkg] = ri
+        bucket = _read_standby_bucket(adb, pkg)
+        if bucket is not None:
+            buckets[pkg] = bucket
+    return {
+        "packages": list(packages),
+        "run_any": run_any,
+        "run_in": run_in,
+        "buckets": buckets,
+    }
+
+
+def _read_ad_bloat_containment(adb: Any, _package: str | None) -> dict[str, Any]:
+    return _read_ad_bloat_for(adb, ("com.miui.msa.global", "com.miui.analytics"))
+
+
+def _write_ad_bloat_containment(
+    adb: Any, value: dict[str, Any], _package: str | None
+) -> None:
+    packages = [str(p) for p in value.get("packages", ())]
+    if value.get("action") == "contain":
+        for pkg in packages:
+            _validate_package(pkg)
+            _checked_shell(adb, "cmd", "appops", "set", pkg, APP_OP, "ignore")
+            try:
+                _checked_shell(adb, "cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "ignore")
+            except Exception:
+                pass
+            cur_bucket = _read_standby_bucket(adb, pkg)
+            if cur_bucket is not None and cur_bucket.isdigit() and int(cur_bucket) > 5:
+                try:
+                    _checked_shell(adb, "am", "set-standby-bucket", pkg, "restricted")
+                except Exception:
+                    pass
+            try:
+                _checked_shell(adb, "am", "force-stop", pkg)
+            except Exception:
+                pass
+        return
+
+    run_any = value.get("run_any") or {}
+    run_in = value.get("run_in") or {}
+    buckets = value.get("buckets") or {}
+    for pkg in packages:
+        _validate_package(pkg)
+        prior_any = run_any.get(pkg)
+        if prior_any in APP_OP_MODES:
+            _checked_shell(adb, "cmd", "appops", "set", pkg, APP_OP, prior_any)
+        prior_in = run_in.get(pkg)
+        if prior_in in APP_OP_MODES:
+            try:
+                _checked_shell(adb, "cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", prior_in)
+            except Exception:
+                pass
+        prior_bucket = STANDBY_CODE_TO_NAME.get(str(buckets.get(pkg) or ""))
+        if prior_bucket in STANDBY_BUCKETS:
+            try:
+                _checked_shell(adb, "am", "set-standby-bucket", pkg, prior_bucket)
+            except Exception:
+                pass
+
+
+def _verify_ad_bloat_containment(
+    adb: Any, expected: dict[str, Any], _package: str | None
+) -> bool:
+    packages = [str(p) for p in expected.get("packages", ())]
+    if not packages:
+        return False
+    if expected.get("action") == "contain":
+        return all(_read_appop(adb, pkg) == "ignore" for pkg in packages)
+    run_any = expected.get("run_any") or {}
+    return all(
+        _read_appop(adb, pkg) == run_any.get(pkg)
+        for pkg in packages
+        if run_any.get(pkg) in APP_OP_MODES
+    )
+
+
+def _ad_bloat_precondition(context: DeviceContext) -> tuple[bool, str]:
+    pkgs = context.capabilities.get("ad_bloat_packages")
+    if context.capabilities.get("ad_bloat_containment") is not True or not pkgs:
+        return False, "No background ad/telemetry bloat daemons or appops control available."
+    return True, "Ad/telemetry bloat containment is available."
 
 
 ACTION_REGISTRY: dict[str, Action] = {
@@ -1136,6 +1265,23 @@ ACTION_REGISTRY: dict[str, Action] = {
             "background CPU/swap churn while keeping instant resume. Persists across reboot."
         ),
     ),
+    "ad_bloat_containment": Action(
+        action_id="ad_bloat_containment",
+        title="Contain background ad, telemetry & carousel bloat (zero uninstalls)",
+        precondition=_ad_bloat_precondition,
+        read_current=_read_ad_bloat_containment,
+        apply=_write_ad_bloat_containment,
+        restore=_write_ad_bloat_containment,
+        verify=_verify_ad_bloat_containment,
+        setting="appops ignore + restricted bucket + force-stop (ad/carousel/analytics daemons)",
+        operation="set",
+        restore_kind="ad_bloat_containment",
+        warning=(
+            "Zero apps uninstalled or data erased. Stops ad/telemetry/carousel background daemons "
+            "(msa, analytics, daemon, fashiongallery, facebook services) from eating RAM. Note: if a "
+            "lockscreen ad image is already cached, also set a static wallpaper or disable Wallpaper Carousel in Settings."
+        ),
+    ),
 }
 
 
@@ -1208,6 +1354,10 @@ def _restore_data(action: Action, old_value: Any) -> dict[str, Any]:
         if not isinstance(old_value, dict) or not old_value:
             raise ValueError("HyperOS privacy journal entry is missing prior values.")
         return {"kind": "hyperos_privacy"}
+    if action.restore_kind == "ad_bloat_containment":
+        if not isinstance(old_value, dict) or not old_value.get("packages"):
+            raise ValueError("Ad-bloat journal entry is missing contained package list.")
+        return {"kind": "ad_bloat_containment"}
     raise ValueError("Unknown restore operation.")
 
 
@@ -1235,17 +1385,14 @@ def _is_settings_permission_error(error: Exception) -> bool:
     )
 
 
-def apply_action(
+def _prepare_action_payload(
     action_id: str,
     adb: Any,
     context: DeviceContext,
-    journal: LocalJournal,
-    *,
-    value: str | None = None,
-    package: str | None = None,
-    confirm: ConfirmCallback,
-) -> ActionResult:
-    """Prepare, confirm, apply, verify, and if needed roll back one allowlisted action."""
+    value: str | None,
+    package: str | None,
+) -> tuple[Action, str | None, Any, Any, ActionResult | None]:
+    """Validate inputs, inspect current state, and compute the exact requested payload."""
     try:
         action = ACTION_REGISTRY[action_id]
     except KeyError as error:
@@ -1254,7 +1401,7 @@ def apply_action(
     package = _check_action_package(action_id, package, context)
     allowed, reason = action.precondition(context)
     if not allowed:
-        return ActionResult(action_id, False, False, message=reason)
+        return action, package, None, None, ActionResult(action_id, False, False, message=reason)
 
     if action_id == "animation_scale":
         if value not in {"0.5", "0.0"}:
@@ -1337,11 +1484,30 @@ def apply_action(
         if value not in {None, "enabled", "disabled", "default"}:
             raise ValueError("Cached apps freezer must be 'enabled', 'disabled', or 'default'.")
         requested = value or "enabled"
+    elif action_id == "ad_bloat_containment":
+        if value is not None:
+            raise ValueError("Ad-bloat containment does not accept a custom value.")
+        bloat_pkgs = tuple(
+            p
+            for p in (context.capabilities.get("ad_bloat_packages") or ())
+            if PACKAGE_ID_RE.fullmatch(str(p)) is not None
+        )
+        if not bloat_pkgs:
+            return (
+                action,
+                package,
+                None,
+                None,
+                ActionResult(action_id, False, False, message="No ad/bloat packages discovered."),
+            )
+        requested = {"packages": list(bloat_pkgs), "action": "contain"}
     else:
         raise ValueError("Action is not in the reversible allowlist.")
 
     if action_id == "call_path_protection":
         old_value = _read_call_path_for(adb, tuple(requested["packages"]))
+    elif action_id == "ad_bloat_containment":
+        old_value = _read_ad_bloat_for(adb, tuple(requested["packages"]))
     else:
         old_value = action.read_current(adb, package)
 
@@ -1359,13 +1525,62 @@ def apply_action(
         requested = ",".join(existing_items)
     elif action_id == "hyperos_privacy_trim":
         if not old_value:
-            return ActionResult(
-                action.action_id,
-                False,
-                False,
-                message="No readable HyperOS ad/telemetry keys were found.",
+            return (
+                action,
+                package,
+                old_value,
+                None,
+                ActionResult(
+                    action.action_id,
+                    False,
+                    False,
+                    message="No readable HyperOS ad/telemetry keys were found.",
+                ),
             )
         requested = {k: "0" for k in old_value}
+
+    return action, package, old_value, requested, None
+
+
+def is_action_already_applied(
+    action_id: str,
+    adb: Any,
+    context: DeviceContext,
+    *,
+    value: str | None = None,
+    package: str | None = None,
+) -> bool:
+    """Return True if the exact target state for ``action_id`` is already active (read-only)."""
+    try:
+        action, clean_pkg, _old_value, requested, early = _prepare_action_payload(
+            action_id, adb, context, value, package
+        )
+    except Exception:
+        return False
+    if early is not None:
+        return False
+    try:
+        return bool(action.verify(adb, requested, clean_pkg))
+    except Exception:
+        return False
+
+
+def apply_action(
+    action_id: str,
+    adb: Any,
+    context: DeviceContext,
+    journal: LocalJournal,
+    *,
+    value: str | None = None,
+    package: str | None = None,
+    confirm: ConfirmCallback,
+) -> ActionResult:
+    """Prepare, confirm, apply, verify, and if needed roll back one allowlisted action."""
+    action, package, old_value, requested, early = _prepare_action_payload(
+        action_id, adb, context, value, package
+    )
+    if early is not None:
+        return early
     restore_operation = _restore_data(action, old_value)
     record = journal.create_pending(
         device_serial=context.device.serial,

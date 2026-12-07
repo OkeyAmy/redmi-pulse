@@ -307,12 +307,17 @@ apply_boost() {
     fi
   fi
 
-  local cur_freezer
-  cur_freezer="$(run_sh "settings get global cached_apps_freezer" | tr -d '\r')"
-  if ask_yes_no "Enable Android Cached Apps Freezer to pause background apps instead of swapping them? (current=${cur_freezer})"; then
-    save_original "ORIG_APP_FREEZER" "$cur_freezer"
-    run_sh "settings put global cached_apps_freezer enabled" >/dev/null 2>&1 || true
-    echo "   Enabled Android Cached Apps Freezer."
+  local cur_freezer powmillet
+  powmillet="$(run_sh "getprop persist.sys.powmillet.enable" | tr -d '\r')"
+  if [[ "${powmillet,,}" == "true" ]]; then
+    echo "   Skipped Cached Apps Freezer: overridden by Xiaomi powmillet (use_freezer=false)."
+  else
+    cur_freezer="$(run_sh "settings get global cached_apps_freezer" | tr -d '\r')"
+    if ask_yes_no "Enable Android Cached Apps Freezer to pause background apps instead of swapping them? (current=${cur_freezer})"; then
+      save_original "ORIG_APP_FREEZER" "$cur_freezer"
+      run_sh "settings put global cached_apps_freezer enabled" >/dev/null 2>&1 || true
+      echo "   Enabled Android Cached Apps Freezer."
+    fi
   fi
 
   local cur_act_log cur_binder cur_wifi_scan cur_ble_scan
@@ -361,9 +366,12 @@ apply_boost() {
     echo "   Protected call-path apps."
   fi
 
-  local cur_rt_list cur_ad cur_dbg_log cur_upl_log cur_mag
+  local cur_rt_list turbosched cur_ad cur_dbg_log cur_upl_log cur_mag
   cur_rt_list="$(run_sh "settings get system rt_pkg_white_list" | tr -d '\r')"
-  if [[ -n "$cur_rt_list" && "$cur_rt_list" != "null" ]]; then
+  turbosched="$(run_sh "getprop persist.sys.turbosched.enable" | tr -d '\r')"
+  if [[ "${turbosched,,}" == "false" || "$turbosched" == "0" ]]; then
+    echo "   Skipped HyperOS RT scheduler list: TurboSched is disabled in firmware."
+  elif [[ -n "$cur_rt_list" && "$cur_rt_list" != "null" ]]; then
     echo ""
     echo "9) HyperOS Real-Time Scheduler whitelist"
     if ask_yes_no "Add core UI apps (launcher, dialer, SystemUI, keyboard, Settings) to HyperOS RT scheduler?"; then
@@ -401,6 +409,29 @@ apply_boost() {
       [[ "$cur_xiaoai_scan" != "null" ]] && save_original "ORIG_XIAOAI_SCAN" "$cur_xiaoai_scan" && run_sh "settings put global bluetooth_support_xiao_ai_scan 0"
       echo "   Disabled HyperOS ad, scan & log upload flags."
     fi
+  fi
+
+  echo ""
+  echo "11) Contain background ad, telemetry & lockscreen carousel bloat (zero uninstalls)"
+  if ask_yes_no "Restrict background execution & force-stop installed Xiaomi/Facebook ad daemons to reclaim RAM?"; then
+    local bp cur_bp mode_bp
+    for bp in com.miui.msa.global com.miui.analytics com.miui.daemon com.miui.android.fashiongallery \
+              com.mi.appfinder com.xiaomi.mipicks com.xiaomi.discover com.xiaomi.aicr \
+              com.facebook.services com.facebook.system com.facebook.appmanager; do
+      if run_sh "pm path $bp" >/dev/null 2>&1; then
+        cur_bp="$(run_sh "cmd appops get $bp RUN_ANY_IN_BACKGROUND" | tr -d '\r')"
+        mode_bp="allow"
+        if [[ "$cur_bp" =~ RUN_ANY_IN_BACKGROUND:\ ([A-Za-z_]+) ]]; then
+          mode_bp="${BASH_REMATCH[1]}"
+        elif [[ "$cur_bp" =~ Default\ mode:\ ([A-Za-z_]+) ]]; then
+          mode_bp="${BASH_REMATCH[1]}"
+        fi
+        mkdir -p "$STATE_DIR"
+        printf 'APPOP\t%s\t%s\n' "$bp" "$mode_bp" >> "$STATE_DIR/appops.undo"
+        run_sh "cmd appops set $bp RUN_ANY_IN_BACKGROUND ignore && cmd appops set $bp RUN_IN_BACKGROUND ignore; am set-standby-bucket $bp restricted; am force-stop $bp" >/dev/null 2>&1 || true
+      fi
+    done
+    echo "   Contained background ad/telemetry bloat (also set a static wallpaper or disable Wallpaper Carousel in Settings to clear any cached lockscreen ad)."
   fi
 
   echo ""

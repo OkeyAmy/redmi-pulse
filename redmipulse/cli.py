@@ -276,6 +276,15 @@ def _build_dynamic_fix_menu(context: Any) -> list[tuple[str, str, str | None, bo
         specs.append(
             ("hyperos_privacy_trim", "Disable HyperOS personalized ads & log uploads", None, False)
         )
+    if context.capabilities.get("ad_bloat_containment") is True:
+        specs.append(
+            (
+                "ad_bloat_containment",
+                "Contain background ad, telemetry & lockscreen carousel bloat (reclaims RAM, zero uninstalls)",
+                None,
+                False,
+            )
+        )
     specs.append(
         ("art_compile", "Compile a chosen app ahead-of-time (ART speed-profile)", "speed-profile", True)
     )
@@ -425,7 +434,12 @@ def _run_guided_boost_workflow(
     input_fn: InputFn,
     output_fn: OutputFn,
 ) -> int:
-    from .actions import SETTINGS_WRITE_ACTIONS, apply_action
+    from .actions import (
+        ACTION_REGISTRY,
+        SETTINGS_WRITE_ACTIONS,
+        apply_action,
+        is_action_already_applied,
+    )
     from .device import build_device_context
     from .journal import LocalJournal
 
@@ -438,6 +452,11 @@ def _run_guided_boost_workflow(
     if isinstance(ram_gib, float):
         tier = "compact (<=4.5 GiB)" if ram_gib <= 4.5 else ("midrange" if ram_gib <= 7.5 else "high-RAM (8+ GiB)")
         output_fn(f"Detected RAM: {ram_gib:.1f} GiB ({tier})")
+
+    for reason_key in ("cached_apps_freezer_blocked_reason", "hyperos_rt_scheduler_blocked_reason"):
+        blocked_msg = context.capabilities.get(reason_key)
+        if isinstance(blocked_msg, str) and blocked_msg:
+            output_fn(f"Firmware note: skipped override-locked tweak ({blocked_msg})")
 
     steps: list[tuple[str, str | None]] = [
         ("animation_scale", "0.5"),
@@ -467,6 +486,8 @@ def _run_guided_boost_workflow(
         steps.append(("hyperos_rt_scheduler", None))
     if context.capabilities.get("hyperos_privacy_trim") is True:
         steps.append(("hyperos_privacy_trim", None))
+    if context.capabilities.get("ad_bloat_containment") is True:
+        steps.append(("ad_bloat_containment", None))
 
     applied_count = 0
     settings_writes_blocked = False
@@ -475,6 +496,10 @@ def _run_guided_boost_workflow(
             output_fn(
                 f"Skipped {action_id}: settings writes require USB debugging (Security settings)."
             )
+            continue
+        if is_action_already_applied(action_id, client, context, value=value):
+            title = ACTION_REGISTRY[action_id].title
+            output_fn(f"Already active: {title} (no change needed).")
             continue
         try:
             res = apply_action(
@@ -514,6 +539,10 @@ def _run_guided_boost_workflow(
     output_fn(
         f"\nGuided Speed Boost finished ({applied_count} setting change(s) applied & verified; "
         f"{compiled_count} core app(s) compiled)."
+    )
+    output_fn(
+        "Tip: Switch to instant 0.0× animations anytime in option 2; if a lockscreen ad "
+        "wallpaper was already cached, set a static wallpaper or turn off Settings -> Lock screen -> Wallpaper Carousel."
     )
     return 0
 

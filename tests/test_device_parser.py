@@ -158,6 +158,9 @@ class DeviceParserTests(unittest.TestCase):
                     ("settings", "get", "system", "rt_pkg_white_list"): "com.whatsapp\n",
                     ("settings", "get", "global", "personalized_ad_enabled"): "1\n",
                     ("settings", "get", "secure", "upload_debug_log_pref"): "1\n",
+                    ("getprop", "persist.sys.powmillet.enable"): "false\n",
+                    ("getprop", "persist.sys.turbosched.enable"): "true\n",
+                    ("pm", "path", "com.miui.msa.global"): "package:/system/app/MSA/MSA.apk\n",
                     ("pm", "path", "com.google.android.gms"): "package:/product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk\n",
                     ("dumpsys", "display"): "supportedRefreshRates [120.0, 90.0, 60.0]\n",
                     ("cat", "/proc/meminfo"): "MemTotal: 8192000 kB\n",
@@ -203,6 +206,8 @@ class DeviceParserTests(unittest.TestCase):
         self.assertTrue(context.capabilities["call_path_protection"])
         self.assertTrue(context.capabilities["hyperos_rt_scheduler"])
         self.assertTrue(context.capabilities["hyperos_privacy_trim"])
+        self.assertTrue(context.capabilities["ad_bloat_containment"])
+        self.assertEqual(context.capabilities["ad_bloat_packages"], ("com.miui.msa.global",))
         self.assertIn("com.google.android.gms", context.capabilities["core_packages"])
         self.assertEqual(context.capabilities["launchable_packages"], ("com.android.settings",))
         self.assertIn("com.example.launcher", context.capabilities["core_packages"])
@@ -245,6 +250,40 @@ class DeviceParserTests(unittest.TestCase):
         self.assertFalse(context.capabilities["hyperos_rt_scheduler"])
         self.assertFalse(context.capabilities["hyperos_privacy_trim"])
         self.assertEqual(context.capabilities["supported_refresh_rates"], (60,))
+
+    def test_build_device_context_gates_powmillet_and_turbosched_and_discovers_bloat(self):
+        from redmipulse.adb import AdbClient
+
+        class HyperOsGatedRunner:
+            def __call__(self, args, timeout=15):
+                args = tuple(args)
+                command = args[4:]
+                outputs = {
+                    ("settings", "get", "global", "cached_apps_freezer"): "enabled\n",
+                    ("getprop", "persist.sys.powmillet.enable"): "true\n",
+                    ("settings", "get", "system", "rt_pkg_white_list"): "com.whatsapp\n",
+                    ("getprop", "persist.sys.turbosched.enable"): "false\n",
+                    ("cmd", "appops", "get", "com.android.settings", "RUN_ANY_IN_BACKGROUND"): "Default mode: allow\n",
+                    ("pm", "path", "com.miui.msa.global"): "package:/system/app/MSA/MSA.apk\n",
+                    ("pm", "path", "com.miui.android.fashiongallery"): "package:/product/priv-app/Fashion/Fashion.apk\n",
+                }
+                if command[:2] == ("pm", "path") and command not in outputs:
+                    return CommandResult(args, 1, "", "", 1)
+                return CommandResult(args, 0, outputs.get(command, "null\n"), "", 1)
+
+        device = parse_devices("List of devices attached\nHYPER-0001 device\n")[0]
+        ctx = build_device_context(
+            AdbClient("adb", serial=device.serial, runner=HyperOsGatedRunner()), device
+        )
+        self.assertFalse(ctx.capabilities["cached_apps_freezer"])
+        self.assertIn("powmillet", ctx.capabilities["cached_apps_freezer_blocked_reason"])
+        self.assertFalse(ctx.capabilities["hyperos_rt_scheduler"])
+        self.assertIn("TurboSched", ctx.capabilities["hyperos_rt_scheduler_blocked_reason"])
+        self.assertTrue(ctx.capabilities["ad_bloat_containment"])
+        self.assertEqual(
+            ctx.capabilities["ad_bloat_packages"],
+            ("com.miui.msa.global", "com.miui.android.fashiongallery"),
+        )
 
 
 if __name__ == "__main__":

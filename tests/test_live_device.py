@@ -37,6 +37,14 @@ class LiveDeviceContractTests(unittest.TestCase):
         self.assertTrue(ctx.capabilities.get("supported_refresh_rates"))
         self.assertTrue(ctx.capabilities.get("core_packages"))
         self.assertTrue(ctx.capabilities.get("call_path_packages"))
+        powmillet = self.adb.shell("getprop", "persist.sys.powmillet.enable").stdout.strip().lower()
+        if powmillet == "true":
+            self.assertFalse(ctx.capabilities.get("cached_apps_freezer"))
+            self.assertTrue(ctx.capabilities.get("cached_apps_freezer_blocked_reason"))
+        turbosched = self.adb.shell("getprop", "persist.sys.turbosched.enable").stdout.strip().lower()
+        if turbosched in {"false", "0"}:
+            self.assertFalse(ctx.capabilities.get("hyperos_rt_scheduler"))
+            self.assertTrue(ctx.capabilities.get("hyperos_rt_scheduler_blocked_reason"))
 
     def test_live_swap_rate_measurement_returns_real_counters(self):
         result = measure_swap_rate(self.adb, seconds=3)
@@ -47,29 +55,30 @@ class LiveDeviceContractTests(unittest.TestCase):
 
     def test_live_apply_and_restore_round_trip_with_isolated_journal(self):
         ctx = build_device_context(self.adb, self.device)
-        if ctx.capabilities.get("cached_apps_freezer") is not True:
-            self.skipTest("cached_apps_freezer capability not available on this target")
+        if ctx.capabilities.get("disable_window_blurs") is not True:
+            self.skipTest("disable_window_blurs capability not available on this target")
 
-        prior = self.adb.shell("settings", "get", "global", "cached_apps_freezer").stdout.strip()
+        prior = self.adb.shell("settings", "get", "global", "disable_window_blurs").stdout.strip()
+        target = "0" if prior == "1" else "1"
         with tempfile.TemporaryDirectory() as tmpdir:
             journal = LocalJournal(Path(tmpdir))
             applied = apply_action(
-                "cached_apps_freezer",
+                "disable_window_blurs",
                 self.adb,
                 ctx,
                 journal,
-                value="enabled",
+                value=target,
                 confirm=lambda _d: True,
             )
             self.assertTrue(applied.applied and applied.verified, applied.message)
             self.assertEqual(
-                self.adb.shell("settings", "get", "global", "cached_apps_freezer").stdout.strip(),
-                "enabled",
+                self.adb.shell("settings", "get", "global", "disable_window_blurs").stdout.strip(),
+                target,
             )
             restored = restore_action(self.adb, journal, journal.pending()[0])
             self.assertTrue(restored.verified, restored.message)
             self.assertEqual(
-                self.adb.shell("settings", "get", "global", "cached_apps_freezer").stdout.strip(),
+                self.adb.shell("settings", "get", "global", "disable_window_blurs").stdout.strip(),
                 prior,
             )
             self.assertEqual(journal.pending(), [])

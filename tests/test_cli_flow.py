@@ -291,14 +291,17 @@ class CliFlowTests(unittest.TestCase):
             supported_refresh_rates=(60, 90),
             hyperos_speed_mode=True,
             memory_oom_tuning=True,
-            cached_apps_freezer=True,
+            cached_apps_freezer=False,
+            cached_apps_freezer_blocked_reason="Overridden by Xiaomi powmillet (persist.sys.powmillet.enable=true).",
             system_tracing_off=True,
             background_scans_off=True,
             call_path_protection=True,
             call_path_packages=("com.google.android.dialer", "com.android.phone"),
-            hyperos_rt_scheduler=True,
-            core_packages=("com.miui.home",),
+            hyperos_rt_scheduler=False,
+            hyperos_rt_scheduler_blocked_reason="HyperOS TurboSched is disabled in firmware (persist.sys.turbosched.enable=false).",
             hyperos_privacy_trim=True,
+            ad_bloat_containment=True,
+            ad_bloat_packages=("com.miui.msa.global",),
             total_ram_gib=3.56,
             art_compile=False,
         )
@@ -310,6 +313,9 @@ class CliFlowTests(unittest.TestCase):
                 "deviceidle_whitelist": set(),
                 ("bucket", "com.google.android.dialer"): "20",
                 ("bucket", "com.android.phone"): "5",
+                ("com.miui.msa.global", "RUN_ANY_IN_BACKGROUND"): "allow",
+                ("com.miui.msa.global", "RUN_IN_BACKGROUND"): "allow",
+                ("bucket", "com.miui.msa.global"): "10",
             },
             fail_settings_put_255=True,
         )
@@ -317,9 +323,9 @@ class CliFlowTests(unittest.TestCase):
             journal = LocalJournal(Path(tmpdir))
             prompts = []
             outputs = []
-            # Only 3 prompts should happen: (1) animation_scale -> blocked, (2) memory_oom_tuning -> y,
-            # (3) call_path_protection -> y. All other 9 settings actions are skipped without prompting!
-            answers = iter(["y", "y", "y"])
+            # Only 4 prompts should happen: (1) animation_scale -> blocked, (2) memory_oom_tuning -> y,
+            # (3) call_path_protection -> y, (4) ad_bloat_containment -> y.
+            answers = iter(["y", "y", "y", "y"])
 
             def prompt_fn(text):
                 prompts.append(text)
@@ -331,14 +337,54 @@ class CliFlowTests(unittest.TestCase):
                 rc = _run_guided_boost_workflow(adb, ctx.device, prompt_fn, outputs.append)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(len(prompts), 3)
-            self.assertEqual(len(journal.pending()), 2)
+            self.assertEqual(len(prompts), 4)
+            self.assertEqual(len(journal.pending()), 3)
             self.assertEqual(
                 {r.action_id for r in journal.pending()},
-                {"memory_oom_tuning", "call_path_protection"},
+                {"memory_oom_tuning", "call_path_protection", "ad_bloat_containment"},
             )
+            self.assertTrue(any("powmillet" in l for l in outputs))
+            self.assertTrue(any("TurboSched" in l for l in outputs))
             self.assertTrue(any("USB debugging (Security settings)" in l for l in outputs))
-            self.assertTrue(any("2 setting change(s) applied & verified" in l for l in outputs))
+            self.assertTrue(any("3 setting change(s) applied & verified" in l for l in outputs))
+
+    def test_guided_boost_skips_already_active_actions_without_inflating_count(self):
+        ctx = device_context(
+            animation_scales=True,
+            disable_window_blurs=True,
+            wallpaper_animation=True,
+            art_compile=False,
+        )
+        adb = FakeAdb(
+            values={
+                # animation_scale and wallpaper_animation already match; only disable_window_blurs needs applying.
+                ("global", "window_animation_scale"): "0.5",
+                ("global", "transition_animation_scale"): "0.5",
+                ("global", "animator_duration_scale"): "0.5",
+                ("global", "disable_window_blurs"): "0",
+                ("global", "wallpaper_animation_supported"): "0",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            journal = LocalJournal(Path(tmpdir))
+            outputs = []
+            prompts = []
+
+            def prompt_fn(text):
+                prompts.append(text)
+                return "y"
+
+            with patch("redmipulse.device.build_device_context", return_value=ctx), patch(
+                "redmipulse.journal.LocalJournal", return_value=journal
+            ):
+                rc = _run_guided_boost_workflow(adb, ctx.device, prompt_fn, outputs.append)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(len(journal.pending()), 1)
+            self.assertEqual(journal.pending()[0].action_id, "disable_window_blurs")
+            self.assertEqual(sum("Already active:" in l for l in outputs), 2)
+            self.assertTrue(any("1 setting change(s) applied & verified" in l for l in outputs))
 
     def test_core_compile_workflow_caps_heavy_shared_runtimes_to_speed_profile(self):
         ctx = device_context(

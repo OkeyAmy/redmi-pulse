@@ -12,6 +12,7 @@ from redmipulse.actions import (
     _restore_data,
     apply_action,
     apply_animation_scale,
+    is_action_already_applied,
     recover_pending,
     restrict_background,
     restore_action,
@@ -169,6 +170,11 @@ class FakeAdb:
             self.values[("bucket", args[2])] = VALID_STANDBY_BUCKETS[args[3]]
             return CommandResult(command, 0, "", "", 1)
 
+        if args[:2] == ("am", "force-stop"):
+            assert len(args) == 3
+            self.values.setdefault("force_stopped", []).append(args[2])
+            return CommandResult(command, 0, "", "", 1)
+
         if args[0] == "device_config":
             subcmd, namespace, key = args[1], args[2], args[3]
             if subcmd == "get":
@@ -234,6 +240,7 @@ class ActionTests(unittest.TestCase):
             },
             "call_path_protection": {"packages": {}},
             "hyperos_privacy": {"personalized_ad_enabled": "1"},
+            "ad_bloat_containment": {"packages": ["com.miui.msa.global"], "run_any": {"com.miui.msa.global": "allow"}},
         }
         self.assertGreater(len(ACTION_REGISTRY), 0)
         for action_id, action in ACTION_REGISTRY.items():
@@ -581,6 +588,23 @@ class ActionTests(unittest.TestCase):
         self.assertNotIn(("system", "user_refresh_rate"), adb.values)
         self.assertEqual(self.journal.pending(), [])
 
+        # If cmd display set-match-content-frame-rate-pref 0 fails silently, verify() MUST fail & roll back.
+        fail_match_adb = FakeAdb(
+            values={
+                ("secure", "miui_refresh_rate"): "60",
+                ("system", "min_refresh_rate"): "60",
+                ("system", "peak_refresh_rate"): "60",
+                "match_content_frame_rate": "1",
+            },
+            fail_on={("cmd", "display", "set-match-content-frame-rate-pref", "0")},
+        )
+        res_match = apply_action(
+            "miui_refresh_rate", fail_match_adb, ctx, self.journal, value="90", confirm=lambda _d: True
+        )
+        self.assertFalse(res_match.verified)
+        self.assertEqual(fail_match_adb.values[("secure", "miui_refresh_rate")], "60")
+        self.assertEqual(self.journal.pending(), [])
+
     def test_appop_parses_no_operations_default_mode_allow(self):
         pkg = "com.example.reader"
         adb = FakeAdb(
@@ -895,6 +919,48 @@ class ActionTests(unittest.TestCase):
         )
         failed_cp = apply_action("call_path_protection", bad_cp_adb, ctx, self.journal, confirm=lambda _d: True)
         self.assertFalse(failed_cp.verified)
+        self.assertEqual(self.journal.pending(), [])
+
+    def test_is_action_already_applied_and_ad_bloat_containment_round_trip(self):
+        bloat_pkgs = ("com.miui.msa.global", "com.miui.android.fashiongallery")
+        ctx = device_context(
+            animation_scales=True,
+            ad_bloat_containment=True,
+            ad_bloat_packages=bloat_pkgs,
+        )
+        adb = FakeAdb(
+            values={
+                ("global", "window_animation_scale"): "0.5",
+                ("global", "transition_animation_scale"): "0.5",
+                ("global", "animator_duration_scale"): "0.5",
+                ("com.miui.msa.global", "RUN_ANY_IN_BACKGROUND"): "allow",
+                ("com.miui.msa.global", "RUN_IN_BACKGROUND"): "allow",
+                ("bucket", "com.miui.msa.global"): "10",
+                ("com.miui.android.fashiongallery", "RUN_ANY_IN_BACKGROUND"): "default",
+                ("com.miui.android.fashiongallery", "RUN_IN_BACKGROUND"): "default",
+                ("bucket", "com.miui.android.fashiongallery"): "20",
+            }
+        )
+        # animation_scale=0.5 already matches; 0.0 does not; no journal entry created by probe.
+        self.assertTrue(is_action_already_applied("animation_scale", adb, ctx, value="0.5"))
+        self.assertFalse(is_action_already_applied("animation_scale", adb, ctx, value="0.0"))
+        self.assertFalse(is_action_already_applied("ad_bloat_containment", adb, ctx))
+        self.assertEqual(self.journal.pending(), [])
+
+        applied = apply_action("ad_bloat_containment", adb, ctx, self.journal, confirm=lambda _d: True)
+        self.assertTrue(applied.applied and applied.verified)
+        self.assertEqual(adb.values[("com.miui.msa.global", "RUN_ANY_IN_BACKGROUND")], "ignore")
+        self.assertEqual(adb.values[("bucket", "com.miui.msa.global")], "45")
+        self.assertEqual(adb.values[("com.miui.android.fashiongallery", "RUN_ANY_IN_BACKGROUND")], "ignore")
+        self.assertEqual(set(adb.values["force_stopped"]), set(bloat_pkgs))
+        self.assertTrue(is_action_already_applied("ad_bloat_containment", adb, ctx))
+
+        restored = restore_action(adb, self.journal, self.journal.pending()[0])
+        self.assertTrue(restored.verified)
+        self.assertEqual(adb.values[("com.miui.msa.global", "RUN_ANY_IN_BACKGROUND")], "allow")
+        self.assertEqual(adb.values[("bucket", "com.miui.msa.global")], "10")
+        self.assertEqual(adb.values[("com.miui.android.fashiongallery", "RUN_ANY_IN_BACKGROUND")], "default")
+        self.assertEqual(adb.values[("bucket", "com.miui.android.fashiongallery")], "20")
         self.assertEqual(self.journal.pending(), [])
 
 
